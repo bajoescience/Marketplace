@@ -1,15 +1,16 @@
 pub mod job;
 pub mod tx;
 
+use std::vec;
+
 pub use self::job::JobContract;
 pub use self::tx::TxContract;
 
 use borsh::{BorshDeserialize, BorshSerialize};
+use marketplace_wallet::Owner;
 
 use crate::{
-    Verify,
-    helpers::objects::{AgentResult, ID, WU},
-    par_exec::TxOpt,
+    Verify, helpers::objects::{AgentResult, ID, WU}, par_exec::{Tx, TxOpt},
 };
 
 // Contract type for a job
@@ -23,6 +24,10 @@ impl Contract {
     // Genesis Contract
     pub fn genesis() -> Self {
         Self::TX(TxContract::genesis())
+    }
+
+    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
+        Self::TX(TxContract::test_genesis(owner, amount))
     }
 
     // Calculate total new coins in a tx
@@ -41,6 +46,14 @@ impl Contract {
         match self {
             Self::JOB(jobctr) => jobctr.id(),
             Self::TX(txctr) => txctr.id(),
+        }
+    }
+
+    /// Contract transactions
+    pub fn txs(&self) -> Vec<Tx> {
+        match self {
+            Self::JOB(jobctr) => vec![jobctr.get_tx().unwrap()],
+            Self::TX(txctr) => txctr.get_txs().clone()
         }
     }
 
@@ -90,14 +103,10 @@ pub mod tests {
     use marketplace_helpers::functions;
 
     use crate::{
-        Verify,
-        helpers::objects::{AgentResult, CONTRACT_WHITEROOM_SIZE, IdHash, WU},
-        par_exec::{
+        Verify, helpers::objects::{AgentResult, CONTRACT_WHITEROOM_SIZE, IdHash, WU}, par_exec::{
             Bill, Tx, TxIdentifier, TxOpt, TxOptRef,
             contract::job::tests::{resultptr, workptr},
-        },
-        sync_final::BlockHeader,
-        wallet::Owner,
+        }, sync_final::{Block}, wallet::Owner,
     };
 
     use super::{Contract, JobContract, TxContract};
@@ -107,7 +116,7 @@ pub mod tests {
         let ipt_owner = Owner::new_sig();
 
         // Block header
-        let blk_hdr = BlockHeader::genesis();
+        let blk_hdr = *Block::genesis().header();
 
         // Input
         let workptr = workptr(&ipt_owner, blk_hdr);

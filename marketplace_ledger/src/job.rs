@@ -127,15 +127,14 @@ mod tests {
 
     use marketplace_helpers::objects::{AgentResult, WU, WorkSize};
     use marketplace_primitives::{
-        par_exec::{Contract, ExecuteTime, JobContract, TxOpt, TxOptRef, WorkPtr},
-        sync_final::BlockHeader,
+        par_exec::{Contract, TxOpt, TxOptRef, ExecuteTime, JobContract, WorkPtr}, sync_final::{Block, BlockHeader},
     };
     use marketplace_wallet::Owner;
 
     use super::Jobs;
 
     fn job_contract(owner: &Owner, address: u8) -> JobContract {
-        let header = BlockHeader::genesis();
+        let header = *Block::genesis().header();
         let work = WorkPtr::new(
             [address; 32],
             WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),

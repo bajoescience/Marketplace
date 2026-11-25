@@ -1,5 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::objects::{CONTRACT_WHITEROOM_SIZE, ID, WU};
+use marketplace_wallet::Owner;
 use rs_merkle::{MerkleTree, algorithms::Sha256};
 use std::vec;
 
@@ -20,6 +21,13 @@ impl BlockBody {
     pub fn genesis() -> Self {
         Self {
             ctrs: vec![Contract::genesis()],
+        }
+    }
+
+    // Test genesis block
+    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
+        Self {
+            ctrs: vec![Contract::test_genesis(owner, amount)]
         }
     }
 
@@ -119,10 +127,9 @@ mod tests {
     use std::{assert_eq, thread};
 
     use super::*;
-    use crate::par_exec::contract::job::tests::{resultptr, workptr};
+    use crate::{par_exec::contract::job::tests::{resultptr, workptr}, sync_final::Block};
     use crate::{
         par_exec::{Bill, JobContract, TxContract},
-        sync_final::BlockHeader,
     };
 
     // Valid Job contract
@@ -130,7 +137,7 @@ mod tests {
         let owner = Owner::new_sig();
 
         // Input Block header
-        let blk_hdr = BlockHeader::genesis();
+        let blk_hdr = *Block::genesis().header();
 
         // Initialize valid Work Ptr
         let workptr = workptr(&owner, blk_hdr);

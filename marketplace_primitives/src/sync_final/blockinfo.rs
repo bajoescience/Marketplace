@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn blockinfo_header_is_none_below_consensus_threshold() {
         let threshold = functions::bft_thresh(EXPECTED_VOTERS);
-        let header = BlockHeader::genesis();
+        let header = *Block::genesis().header();
         let info = blockinfo_with_validator_headers(None, &[(header, (threshold - 1) as u64)]);
 
         assert!(!info.validators().is_consensus());
@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn blockinfo_header_is_some_at_exact_consensus_threshold() {
         let threshold = functions::bft_thresh(EXPECTED_VOTERS);
-        let header = BlockHeader::genesis();
+        let header = *Block::genesis().header();
         let info = blockinfo_with_validator_headers(None, &[(header, threshold as u64)]);
 
         assert!(info.validators().is_consensus());
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn blockinfo_header_is_some_above_consensus_threshold() {
         let threshold = functions::bft_thresh(EXPECTED_VOTERS);
-        let header = BlockHeader::genesis();
+        let header = *Block::genesis().header();
         let info = blockinfo_with_validator_headers(None, &[(header, (threshold + 1) as u64)]);
 
         assert!(info.validators().is_consensus());
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn blockinfo_header_is_none_for_tied_below_threshold_votes() {
         let threshold = functions::bft_thresh(EXPECTED_VOTERS);
-        let first = BlockHeader::genesis();
+        let first = *Block::genesis().header();
         let second = BlockHeader::new(&first, &BlockBody::new(Vec::new()));
         let split = (threshold - 1) as u64;
         let info = blockinfo_with_validator_headers(None, &[(first, split), (second, split)]);
@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn blockinfo_header_is_consensus_winner_when_votes_are_split() {
         let threshold = functions::bft_thresh(EXPECTED_VOTERS);
-        let winning = BlockHeader::genesis();
+        let winning = *Block::genesis().header();
         let losing = BlockHeader::new(&winning, &BlockBody::new(Vec::new()));
         let info =
             blockinfo_with_validator_headers(None, &[(winning, threshold as u64), (losing, 1)]);
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn blockinfo_header_is_none_when_split_below_consensus() {
         let threshold = functions::bft_thresh(EXPECTED_VOTERS);
-        let first = BlockHeader::genesis();
+        let first = *Block::genesis().header();
         let second = BlockHeader::new(&first, &BlockBody::new(Vec::new()));
         let first_votes = threshold - 1;
         let second_votes = threshold - 2;

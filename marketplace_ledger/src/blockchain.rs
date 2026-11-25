@@ -59,7 +59,25 @@ impl<B: Balances> Blockchain<B> {
         // Initialize blockchain database
         let db = Database::create(path)?;
 
-        Self::init_tables(&db, &mut state)?;
+        let genesis = Block::genesis();
+
+        Self::init_tables(&db, &mut state, genesis)?;
+
+        let blockchain = Self {
+            db: RwLock::new(db),
+            state: Mutex::new(state),
+            cache: Mutex::new(HashMap::new()),
+        };
+
+        Ok(blockchain)
+    }
+
+    /// Blockchain test database
+    pub fn test(path: impl AsRef<Path>, mut state: State<B>, genesis: Block) -> StdResult<Self> {
+        // Initialize blockchain database
+        let db = Database::create(path)?;
+
+        Self::init_tables(&db, &mut state, genesis)?;
 
         let blockchain = Self {
             db: RwLock::new(db),
@@ -261,9 +279,12 @@ impl<B: Balances> Blockchain<B> {
 // Getter methods for database
 impl<B: Balances> Blockchain<B> {
     // Initialize blockchain database tables
-    pub fn init_tables(db: &Database, state: &mut State<B>) -> StdResult<()> {
-        // Genesis block
-        let genesis = Block::genesis();
+    pub fn init_tables(db: &Database, state: &mut State<B>, genesis: Block) -> StdResult<()> {
+        // Update state with genesis block
+        for ctr in genesis.ctrs() {
+            state.update_state_with_ctr(ctr)
+                .expect("Unable to initialize state with genesis block")
+        }
 
         let write_txn = db.begin_write()?;
 
@@ -302,11 +323,9 @@ impl<B: Balances> Blockchain<B> {
                 // Add genesis data to index
                 indexes.insert(0, genesis.id().as_slice())?;
             } else {
-                // Store prev header to validate next block in loop
-                let genesis = metadata.get("genesis")?.unwrap();
+                metadata.insert("genesis", genesis.serialize().as_slice())?;
 
-                // TODO: first blockheader must be eual to genesis 
-                let mut prev_header =  *Block::from_bytes(genesis.value())?.header();
+                let mut prev_header = *genesis.header();
                 
                 // Update state with blocks
                 for entry in indexes.iter()? {
@@ -356,6 +375,9 @@ impl<B: Balances> Blockchain<B> {
                     // becomes the new prev header for the next loop iteration
                     prev_header = current_header
                 }
+
+                // Store latest block header using last prev_header
+                metadata.insert("latest", prev_header.serialize().as_slice())?;
             }
         }
 
@@ -573,7 +595,7 @@ mod tests {
         par_exec::{
             Bill, ExecuteTime, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr,
         },
-        sync_final::{BlockHeader, Proposal, Proposer, Validated, Validator},
+        sync_final::{Proposal, Proposer, Validated, Validator},
     };
     use marketplace_wallet::Owner;
     use std::{
@@ -1065,7 +1087,7 @@ mod tests {
             WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
             refs.to_vec(),
             lock,
-            BlockHeader::genesis(),
+            *Block::genesis().header(),
             ExecuteTime::NOW,
         );
         let mut auth = HashMap::new();
@@ -1110,7 +1132,7 @@ mod tests {
             WorkSize::build(amount + amount).unwrap(),
             refs.to_vec(),
             first_lock,
-            BlockHeader::genesis(),
+            *Block::genesis().header(),
             ExecuteTime::NOW,
         );
         let mut invalid_auth = HashMap::new();
@@ -1162,7 +1184,7 @@ mod tests {
             WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
             refs.to_vec(),
             lock,
-            BlockHeader::genesis(),
+            *Block::genesis().header(),
             ExecuteTime::NOW,
         );
         let mut auth = HashMap::new();
@@ -1207,7 +1229,7 @@ mod tests {
             WorkSize::build(WU::try_from(10_000u128).unwrap()).unwrap(),
             refs.to_vec(),
             lock,
-            BlockHeader::genesis(),
+            *Block::genesis().header(),
             ExecuteTime::NOW,
         );
         let mut auth = HashMap::new();

@@ -26,9 +26,7 @@ pub struct BlockHeader {
 
 // Associated functions
 impl BlockHeader {
-    pub fn genesis() -> Self {
-        let genesis_body = BlockBody::genesis();
-
+    pub fn from_genesis(genesis_body: &BlockBody) -> Self {
         Self {
             index: 0,
             ctr_merkle_root: genesis_body.root(),
@@ -102,7 +100,8 @@ mod tests {
     // Genesis headers should initialize the chain at epoch zero.
     #[test]
     fn genesis_header_has_initial_values() {
-        let header = BlockHeader::genesis();
+        let body = BlockBody::genesis();
+        let header = BlockHeader::from_genesis(&body);
 
         assert_eq!(header.index(), 0);
         assert_eq!(header.prev(), [0u8; 32]);
@@ -113,7 +112,8 @@ mod tests {
     // A new header should reference its previous header and body-derived values.
     #[test]
     fn new_header_references_previous_header_and_body() {
-        let previous = BlockHeader::genesis();
+        let body = BlockBody::genesis();
+        let previous = BlockHeader::from_genesis(&body);
         let body = BlockBody::new(Vec::new());
         let header = BlockHeader::new(&previous, &body);
 
@@ -129,7 +129,8 @@ mod tests {
     // Rebuilding a header from the same previous header and body should be deterministic.
     #[test]
     fn header_construction_is_deterministic() {
-        let previous = BlockHeader::genesis();
+        let body = BlockBody::genesis();
+        let previous = BlockHeader::from_genesis(&body);
         let body = BlockBody::new(Vec::new());
 
         let first = BlockHeader::new(&previous, &body);

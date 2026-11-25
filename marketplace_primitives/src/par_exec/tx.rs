@@ -3,6 +3,7 @@ mod io;
 use std::{format, panic, vec};
 
 pub use io::{TxOpt, TxOptRef};
+use marketplace_wallet::Owner;
 
 use crate::wallet::Lock;
 use crate::{
@@ -197,6 +198,23 @@ impl Tx {
     pub fn genesis() -> Self {
         // Belongs to founder
         let opts = vec![TxOpt::new(Lock::SIG(functions::founders()), WU::GDC())];
+
+        // This timestamp is a constant
+        let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+
+        Self {
+            ver: 0,
+            tid: TxIdentifier::COIN,
+            ipts: vec![],
+            opts,
+            timestamp: dt.timestamp() as u64,
+        }
+    }
+
+    // Initialize test genesis gdc
+    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
+        // Belongs to founder
+        let opts = vec![TxOpt::new(owner.as_lock(), amount)];
 
         // This timestamp is a constant
         let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();

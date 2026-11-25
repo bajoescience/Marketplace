@@ -1,4 +1,4 @@
-use std::vec;
+use std::{fs, path::PathBuf, println, sync::Arc, vec};
 
 use marketplace_core::Core;
 use marketplace_helpers::{
@@ -8,43 +8,84 @@ use marketplace_helpers::{
 use marketplace_ledger::{Blockchain, DefaultBalances, State};
 use marketplace_p2p::Message;
 use marketplace_primitives::{
-    par_exec::{ExecuteTime, TxOptRef, WorkPtr},
-    sync_final::BlockHeader,
+    par_exec::{ExecuteTime, TxOptRef, WorkPtr}, sync_final::Block,
 };
-use marketplace_wallet::Owner;
+use marketplace_wallet::{Owner};
+
+use tokio::task::JoinSet;
 
 #[tokio::main]
 async fn main() -> AgentResult<()> {
     // Utxo state
     let state = State::<DefaultBalances>::new();
 
-    // Blockchain
-    let chain = Blockchain::init("ledger", state).unwrap();
-
     // Node identity used to vote on blocks
     let owner = Owner::new_sig();
 
-    let core = Core::new(chain, owner.clone());
+    // Test
+    let genesis_block = Block::test_genesis(&owner, WU::GDB());
 
-    // Add Workptr message
-    let msg = new_job(&owner);
+    // Blockchain
+    let path = test_db("main");
+    let chain = Arc::new(Blockchain::test(
+        &path, 
+        state,
+        genesis_block.clone()
+    ).unwrap());
 
-    core.handle_message(&msg).await
+    let core = Core::new(Arc::clone(&chain), owner.clone());
+
+
+    let mut set = JoinSet::new();
+
+    for i in 2..22 {
+        let core_clone = Arc::clone(&core);
+
+        // Add Workptr message
+        let msg = new_job(&owner, &genesis_block);
+
+        set.spawn(async move {
+            (i, core_clone.handle_message(&msg).await)
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let (i, Err(e)) = res.unwrap() {
+            println!("Attempt {} is {}", i, e);
+        }
+    }
+
+    println!("{}", chain.len());
+
+    Ok(())
 }
 
-fn new_job(owner: &Owner) -> Message<WorkPtr> {
+fn test_db(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "marketplace_ledger_{name}_{}_{:?}.db",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = fs::remove_file(&path);
+    path
+}
+
+fn new_job(owner: &Owner, block: &Block) -> Message<WorkPtr> {
     let work_addr = functions::dum_bytes();
-    let work_size = WorkSize::build(WU::GDC()).unwrap();
-    let ipts = vec![TxOptRef::new([255u8; 32], 0)];
-    let remainder = Owner::new_sig().as_lock();
-    let blk_hdr = BlockHeader::genesis();
+    let money_size = WorkSize::build(WU::GDB()).unwrap();
+
+    let txs = block.body().ctrs().get(0).unwrap().txs();
+    let tx = txs.get(0).unwrap();
+
+    let ipts = vec![TxOptRef::new(tx.id(), 0)];
+    let remainder = owner.as_lock();
 
     let workptr = WorkPtr::new(
         work_addr,
-        work_size,
+        money_size,
         ipts,
         remainder,
-        blk_hdr,
+        *block.header(),
         ExecuteTime::NOW,
     );
 

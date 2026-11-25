@@ -69,7 +69,7 @@ use tokio::{task::JoinHandle, time};
 /// state data structure (block chain or mempool) to handle.
 pub struct Core<B: Balances + Send + Sync> {
     // Blockchain representing dead state
-    chain: Blockchain<B>,
+    chain: Arc<Blockchain<B>>,
 
     // Cache of active jobs
     jobs: Jobs,
@@ -97,7 +97,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     ///
     /// The `owner` is used to authenticate a node, and it is used to vote
     /// as proposer or validator of blocks on the network.
-    pub fn new(chain: Blockchain<B>, owner: Owner) -> Arc<Self> {
+    pub fn new(chain: Arc<Blockchain<B>>, owner: Owner) -> Arc<Self> {
         // Initialize the blockchain as the dead state
 
         // TODO: Update chain with blocks from network first
@@ -751,11 +751,32 @@ mod tests {
         Arc<Core<DefaultBalances>>,
     ) {
         let path = test_db(name);
-        let chain = Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap();
+        let chain = Arc::new(Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap());
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime_guard = runtime.enter();
         let core = Core::new(chain, Owner::new_sig());
+
+        (path, runtime, core)
+    }
+
+    fn core_with_test_genesis(
+        name: &str,
+        owner: &Owner,
+    ) -> (
+        std::path::PathBuf,
+        tokio::runtime::Runtime,
+        Arc<Core<DefaultBalances>>,
+    ) {
+        let path = test_db(name);
+        let genesis = Block::test_genesis(owner, WU::GDC());
+        let chain = Arc::new(
+            Blockchain::test(&path, State::<DefaultBalances>::new(), genesis).unwrap(),
+        );
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime_guard = runtime.enter();
+        let core = Core::new(chain, owner.clone());
 
         (path, runtime, core)
     }
@@ -766,7 +787,7 @@ mod tests {
             marketplace_helpers::objects::WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
             vec![TxOptRef::new([255; 32], 0)],
             owner.as_wr_lock(),
-            BlockHeader::genesis(),
+            *Block::genesis().header(),
             ExecuteTime::NOW,
         );
         JobContract::new(work)
@@ -839,7 +860,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_below_threshold_consensus() {
         let (path, _runtime, core) = core("validate_blockinfo_below_threshold");
-        let header = BlockHeader::new(&BlockHeader::genesis(), &BlockBody::new(Vec::new()));
+        let header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
         let threshold = marketplace_helpers::functions::bft_thresh(25);
         let mut validators = Whiteroom::<Validated, 33>::new();
         let owner = Owner::new_sig();
@@ -863,7 +884,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_validator_without_authentication() {
         let (path, _runtime, core) = core("validate_blockinfo_validator_auth");
-        let empty_block = Block::empty(&BlockHeader::genesis());
+        let empty_block = Block::empty(Block::genesis().header());
         let info = consensused_blockinfo(&core, *empty_block.header(), 1, None, false);
 
         assert!(core.validate_blockinfo(&info).is_err());
@@ -875,7 +896,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_empty_consensus_is_blocked_by_vrf_verification() {
         let (path, _runtime, core) = core("validate_blockinfo_empty_consensus");
-        let empty_block = Block::empty(&BlockHeader::genesis());
+        let empty_block = Block::empty(Block::genesis().header());
         let info = consensused_blockinfo(&core, *empty_block.header(), 1, None, true);
 
         assert_eq!(
@@ -890,7 +911,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_wrong_no_proposal_header() {
         let (path, _runtime, core) = core("validate_blockinfo_wrong_empty");
-        let wrong_block = Block::new(&BlockHeader::genesis(), BlockBody::genesis());
+        let wrong_block = Block::new(Block::genesis().header(), BlockBody::genesis());
         let info = consensused_blockinfo(&core, *wrong_block.header(), 1, None, true);
 
         assert_eq!(
@@ -905,7 +926,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_proposal_auth_is_blocked_by_vrf_verification() {
         let (path, _runtime, core) = core("validate_blockinfo_proposal_auth");
-        let proposed = Block::new(&BlockHeader::genesis(), BlockBody::new(Vec::new()));
+        let proposed = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
         let proposer_owner = Owner::new_sig();
         fund_owner(&core, &proposer_owner, WU::GDC());
         let proposer = Proposer::new(&proposer_owner, proposed);
@@ -922,7 +943,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_proposal_is_blocked_by_vrf_verification() {
         let (path, _runtime, core) = core("validate_blockinfo_valid_proposal");
-        let proposed = Block::new(&BlockHeader::genesis(), BlockBody::new(Vec::new()));
+        let proposed = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
         let proposer_owner = Owner::new_sig();
         fund_owner(&core, &proposer_owner, WU::GDC());
         let proposer = Proposer::new(&proposer_owner, proposed);
@@ -942,7 +963,7 @@ mod tests {
     #[test]
     fn empty_block_validates_and_does_not_mutate_state() {
         let (path, _runtime, core) = core("validate_empty");
-        let block = Block::new(&BlockHeader::genesis(), BlockBody::new(Vec::new()));
+        let block = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
 
         assert!(core.validate_block(&block).is_ok());
         fs::remove_file(path).unwrap();
@@ -963,7 +984,7 @@ mod tests {
         );
         let tx_contract = TxContract::new(Bill::new(vec![tx]));
         let block = Block::new(
-            &BlockHeader::genesis(),
+            Block::genesis().header(),
             BlockBody::new(vec![Contract::TX(tx_contract)]),
         );
 
@@ -974,7 +995,7 @@ mod tests {
     #[test]
     fn equal_chain_header_is_accepted() {
         let (path, _runtime, core) = core("compare_equal");
-        let header = BlockHeader::new(&BlockHeader::genesis(), &BlockBody::new(Vec::new()));
+        let header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
 
         assert!(core.compare_chain(&header).is_ok());
         fs::remove_file(path).unwrap();
@@ -984,7 +1005,7 @@ mod tests {
     fn expired_chain_header_is_rejected() {
         let (path, _runtime, core) = core("compare_expired");
 
-        let err = core.compare_chain(&BlockHeader::genesis()).unwrap_err();
+        let err = core.compare_chain(Block::genesis().header()).unwrap_err();
         assert_eq!(err, "Error: Expired Block");
         fs::remove_file(path).unwrap();
     }
@@ -993,7 +1014,7 @@ mod tests {
     #[should_panic]
     fn missing_blocks_todo_still_panic_until_implemented() {
         let (path, _runtime, core) = core("compare_missing");
-        let future_header = Block::new(&BlockHeader::genesis(), BlockBody::new(Vec::new()));
+        let future_header = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
         let another_future_header =
             BlockHeader::new(&future_header.header(), &BlockBody::new(Vec::new()));
 
@@ -1107,7 +1128,7 @@ mod tests {
             marketplace_helpers::objects::WorkSize::build(amount).unwrap(),
             vec![reference],
             owner.as_lock(),
-            BlockHeader::genesis(),
+            *Block::genesis().header(),
             ExecuteTime::NOW,
         );
         let mut auth = HashMap::new();
@@ -1136,7 +1157,7 @@ mod tests {
             .unwrap(),
             vec![reference],
             owner.as_lock(),
-            BlockHeader::genesis(),
+            *Block::genesis().header(),
             ExecuteTime::NOW,
         );
         let mut auth = HashMap::new();
@@ -1158,7 +1179,7 @@ mod tests {
         let input_amount = WU::try_from(10_000).unwrap();
         let reference = fund_owner(&core, &owner, input_amount);
         let missing_header =
-            BlockHeader::new(&BlockHeader::genesis(), &BlockBody::new(Vec::new()));
+            BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
         let work = WorkPtr::new(
             [73; 32],
             marketplace_helpers::objects::WorkSize::build(input_amount).unwrap(),
@@ -1186,6 +1207,47 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    // An owner funded with the entire test-genesis GDC supply can generate a quorum of subusers.
+    #[test]
+    fn full_gdc_owner_can_generate_enough_subusers_for_consensus() {
+        let owner = Owner::new_sig();
+        let (path, _runtime, core) = core_with_test_genesis("full_gdc_subusers", &owner);
+        let total_gdc = core.chain.total_gdc().unwrap();
+
+        assert_eq!(core.chain.gdc_balance(owner.as_lock()), total_gdc);
+
+        let genesis = Block::test_genesis(&owner, WU::GDC());
+        let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
+        let mut max_subusers = 0;
+        for address in 0u8..8 {
+            let transaction = Tx::new(
+                1,
+                TxIdentifier::COIN,
+                None,
+                Some(vec![TxOpt::new(
+                    owner.as_lock(),
+                    WU::try_from(u128::from(address) + 1).unwrap(),
+                )]),
+            );
+            let previous_block = Block::new(
+                genesis.header(),
+                BlockBody::new(vec![Contract::TX(TxContract::new(Bill::new(vec![
+                    transaction,
+                ])))]),
+            );
+            let candidate = Block::empty(previous_block.header());
+            let proposer = Proposer::new(&owner, candidate);
+
+            max_subusers = max_subusers.max(core.get_subusers(&proposer).unwrap());
+        }
+
+        assert!(
+            max_subusers >= threshold,
+            "full GDC owner generated {max_subusers} subusers, below consensus threshold {threshold}"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn concurrent_core_operations_make_progress_without_deadlock() {
         let (path, _runtime, core) = core("concurrency");
@@ -1202,7 +1264,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 for iteration in 0..100 {
-                    let block = Block::new(&BlockHeader::genesis(), BlockBody::new(Vec::new()));
+                    let block = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
                     let _ = core.validate_block(&block);
                     core.handle_epoch();
                     let _ = core.finalize_block(None);

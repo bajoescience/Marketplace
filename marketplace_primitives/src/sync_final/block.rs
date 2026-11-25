@@ -4,7 +4,8 @@ mod header;
 pub use body::BlockBody;
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use header::BlockHeader;
-use marketplace_helpers::objects::{AgentResult, ID, IdHash};
+use marketplace_helpers::objects::{AgentResult, ID, IdHash, WU};
+use marketplace_wallet::Owner;
 use std::format;
 
 use crate::par_exec::Contract;
@@ -41,9 +42,21 @@ impl Block {
 
     // Genesis block
     pub fn genesis() -> Self {
+        let body = BlockBody::genesis();
+        
         Block {
-            header: BlockHeader::genesis(),
-            body: BlockBody::genesis(),
+            header: BlockHeader::from_genesis(&body),
+            body,
+        }
+    }
+
+    // Test genesis block
+    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
+        let body = BlockBody::test_genesis(owner, amount);
+
+        Block { 
+            header: BlockHeader::from_genesis(&body), 
+            body 
         }
     }
 }
@@ -135,7 +148,7 @@ mod tests {
     // A newly constructed block should expose its previous-header linkage and body.
     #[test]
     fn new_block_exposes_header_and_body() {
-        let previous = BlockHeader::genesis();
+        let previous = *Block::genesis().header();
         let body = BlockBody::new(Vec::new());
         let block = Block::new(&previous, body);
 
@@ -161,7 +174,7 @@ mod tests {
     // Block validation should accept the header used to construct the block.
     #[test]
     fn block_validates_against_previous_header() -> AgentResult<()> {
-        let previous = BlockHeader::genesis();
+        let previous = *Block::genesis().header();
         let body = BlockBody::new(Vec::new());
         let block = Block::new(&previous, body);
 
@@ -171,7 +184,7 @@ mod tests {
     // Block validation should reject a different previous header.
     #[test]
     fn block_rejects_wrong_previous_header() {
-        let previous = BlockHeader::genesis();
+        let previous = *Block::genesis().header();
         let body = BlockBody::new(Vec::new());
         let block = Block::new(&previous, body);
         let wrong_previous = BlockHeader::new(&previous, &BlockBody::new(Vec::new()));

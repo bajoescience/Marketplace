@@ -18,6 +18,6 @@ mod tests {
 
         assert_eq!(genesis.header().index(), 0);
         assert_eq!(body.len(), 1);
-        assert_eq!(BlockHeader::genesis().index(), 0);
+        assert_eq!(Block::genesis().header().index(), 0);
     }
 }

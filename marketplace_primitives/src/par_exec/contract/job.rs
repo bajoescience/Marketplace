@@ -265,8 +265,7 @@ pub mod tests {
     use marketplace_wallet::{Owner, crypto::Crypto};
 
     use crate::{
-        par_exec::{ExecuteTime, ResultInfo, TxOptRef},
-        sync_final::{BlockBody, BlockHeader},
+        par_exec::{ExecuteTime, ResultInfo, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader},
     };
 
     use super::*;
@@ -282,7 +281,7 @@ pub mod tests {
 
     // BlockHeader
     fn blk_hdr() -> BlockHeader {
-        BlockHeader::genesis()
+        *Block::genesis().header()
     }
 
     // WorkPtr

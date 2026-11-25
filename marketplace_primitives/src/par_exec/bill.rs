@@ -2,7 +2,11 @@
 //!
 //! A list of related transactions to be finalized by the network
 
+use std::vec;
+
 use borsh::{BorshDeserialize, BorshSerialize};
+use marketplace_helpers::objects::WU;
+use marketplace_wallet::Owner;
 
 use crate::par_exec::Tx;
 
@@ -17,6 +21,11 @@ impl Bill {
     // Initialize genesis Bill for currencies
     pub fn genesis() -> Self {
         Self(vec![Tx::genesis(), Tx::gtt()])
+    }
+
+    // Initialize test genesis bill
+    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
+        Self(vec![Tx::test_genesis(owner, amount)])
     }
 }
 

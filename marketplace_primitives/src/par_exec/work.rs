@@ -210,14 +210,16 @@ mod tests {
     use marketplace_helpers::objects::WU;
     use marketplace_wallet::Owner;
 
-    use super::*;
+    use crate::sync_final::Block;
+
+use super::*;
     // Work pointer getters should return the values supplied at construction.
     #[test]
     fn work_pointer_getters() {
         let owner = Owner::new_sig();
 
         let work_addr = [1u8; 32];
-        let blk_hdr = BlockHeader::genesis();
+        let blk_hdr = *Block::genesis().header();
         let size = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
         let work_ptr = WorkPtr::new(
             work_addr,
@@ -231,7 +233,7 @@ mod tests {
         assert_eq!(work_ptr.work_addr(), &work_addr);
         assert_eq!(work_ptr.work_size().into(), size.into());
         assert_eq!(work_ptr.ipts(), &vec![TxOptRef::new([255; 32], 0)]);
-        assert_eq!(work_ptr.blk_hdr(), &BlockHeader::genesis());
+        assert_eq!(work_ptr.blk_hdr(), Block::genesis().header());
         assert!(matches!(work_ptr.do_at(), ExecuteTime::AFTER(10)));
     }
 }

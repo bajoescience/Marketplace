@@ -442,7 +442,7 @@ mod tests {
             .await
             .expect("retained validator should be accepted");
 
-        let next_header = BlockHeader::new(&BlockHeader::genesis(), &BlockBody::new(Vec::new()));
+        let next_header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
         let next_block = Block::new(&next_header, BlockBody::new(Vec::new()));
         let mismatched_proposer = Proposer::new(&owner, next_block);
         mempool
