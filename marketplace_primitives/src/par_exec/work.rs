@@ -42,7 +42,7 @@ pub enum ExecuteTime {
 /// ```
 /// use marketplace_primitives::{
 ///     par_exec::{ExecuteTime, TxOptRef, WorkPtr},
-///     sync_final::BlockHeader,
+///     sync_final::{BlockBody, BlockHeader},
 ///     Verify,
 /// };
 /// use marketplace_helpers::objects::{WU, IdHash, WorkSize};
@@ -61,7 +61,7 @@ pub enum ExecuteTime {
 /// let employer = Owner::new_sig();
 ///
 /// // ID of latest block header
-/// let blk_hdr = BlockHeader::genesis();
+/// let blk_hdr = BlockHeader::from_genesis(&BlockBody::genesis());
 ///
 /// // Create work pointer instance
 /// let mut workptr = WorkPtr::new(
@@ -106,7 +106,7 @@ impl WorkPtr {
     /// ```
     ///     use marketplace_primitives::{
     ///         par_exec::{ExecuteTime, TxOptRef, WorkPtr},
-    ///         sync_final::BlockHeader,
+    ///         sync_final::{BlockBody, BlockHeader},
     ///         Verify,
     ///     };
     /// use marketplace_helpers::objects::{WU, IdHash, WorkSize};
@@ -128,7 +128,7 @@ impl WorkPtr {
     /// let ipts = vec![TxOptRef::new([255u8; 32], 0)];
     ///
     /// // ID of latest block header
-    /// let blk_hdr = BlockHeader::genesis();
+    /// let blk_hdr = BlockHeader::from_genesis(&BlockBody::genesis());
     ///
     /// // Create work pointer instance
     /// let mut workptr = WorkPtr::new(

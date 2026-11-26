@@ -93,14 +93,14 @@ impl ProposedBlock {
 
 #[cfg(test)]
 mod tests {
-    use marketplace_primitives::sync_final::{Block, Proposal, Proposer};
+    use marketplace_primitives::sync_final::{Block, Proposal};
     use marketplace_wallet::Owner;
 
     use super::ProposedBlock;
 
     fn proposal() -> Proposal {
         let owner = Owner::new_sig();
-        Proposal::new(Proposer::new(&owner, Block::genesis()), Default::default())
+        Proposal::new(&owner, Block::genesis())
     }
 
     // Adding proposals should retain the latest proposal and accumulate its proposer count.
@@ -142,7 +142,7 @@ mod tests {
         let candidate = proposal();
 
         assert_eq!(
-            proposed.cmp_block_gdc(candidate.proposer()),
+            proposed.cmp_block_gdc(candidate.voter()),
             std::cmp::Ordering::Greater
         );
     }
@@ -157,7 +157,7 @@ mod tests {
         };
 
         assert_eq!(
-            proposed.cmp_block_gdc(proposal.proposer()),
+            proposed.cmp_block_gdc(proposal.voter()),
             std::cmp::Ordering::Equal
         );
     }

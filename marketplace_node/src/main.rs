@@ -8,7 +8,7 @@ use marketplace_helpers::{
 use marketplace_ledger::{Blockchain, DefaultBalances, State};
 use marketplace_p2p::Message;
 use marketplace_primitives::{
-    par_exec::{ExecuteTime, TxOptRef, WorkPtr}, sync_final::Block,
+    par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr}, sync_final::Block,
 };
 use marketplace_wallet::{Owner};
 
@@ -38,7 +38,7 @@ async fn main() -> AgentResult<()> {
 
     let mut set = JoinSet::new();
 
-    for i in 2..22 {
+    for i in 2..2200000 {
         let core_clone = Arc::clone(&core);
 
         // Add Workptr message
@@ -55,6 +55,7 @@ async fn main() -> AgentResult<()> {
         }
     }
 
+    
     println!("{}", chain.len());
 
     Ok(())
@@ -70,7 +71,7 @@ fn test_db(name: &str) -> PathBuf {
     path
 }
 
-fn new_job(owner: &Owner, block: &Block) -> Message<WorkPtr> {
+fn new_job(owner: &Owner, block: &Block) -> Message {
     let work_addr = functions::dum_bytes();
     let money_size = WorkSize::build(WU::GDB()).unwrap();
 
@@ -92,7 +93,8 @@ fn new_job(owner: &Owner, block: &Block) -> Message<WorkPtr> {
     // Sign workptr using owner
     let key = owner.sign(&workptr.id());
 
-    let mut work_msg = Message::new(workptr);
-    work_msg.add_auth(owner.as_lock(), key);
-    work_msg
+    let mut jobctr = JobContract::new(workptr);
+    jobctr.add_auth(owner.as_lock(), key);
+
+    Message::Job(jobctr)
 }

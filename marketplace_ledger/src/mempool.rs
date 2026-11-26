@@ -8,7 +8,7 @@ use std::{cmp::Ordering, todo};
 use tokio::sync::{Notify, RwLock, RwLockReadGuard};
 
 use marketplace_primitives::{
-    par_exec::Whiteroom, sync_final::{Proposal, Proposer, Validated, blockinfo::BlockInfo, voter::Voter},
+    par_exec::Whiteroom, sync_final::{Proposal, Proposer, blockinfo::BlockInfo, voter::{Voter, validator::ValidatedWR}},
 };
 
 use marketplace_helpers::{
@@ -26,7 +26,7 @@ struct SyncLists {
     proposed: ProposedBlock,
 
     // Validators
-    validators: Whiteroom<Validated, WHITEROOM_MAX>,
+    validators: Whiteroom<ValidatedWR, WHITEROOM_MAX>,
 }
 
 impl SyncLists {
@@ -44,7 +44,7 @@ impl SyncLists {
             // For each member, if the member has the same block as the proposal
             // add that member
             for member in self.validators.owned_members() {
-                if member.validator().header().id() == proposal.block().id() {
+                if member.validated.voter().header().id() == proposal.block().id() {
                     new_validators.add_member(member).unwrap();
                 }
             }
@@ -160,17 +160,21 @@ impl Mempool {
         // Validators must be in consensus
         let block_id = *validators.winning_vote().unwrap().0;
 
-        let sync_lists = self.sync_lists();
-        let proposal = sync_lists.proposed.get_proposal().unwrap();
+        let proposal = self.get_proposal();
 
-        // If self does not hold the proposal with a similar block
-        // try to receive block
-        if proposal.block().id() != block_id {
-            // Request proposal
-            todo!()
-        }
+        match &proposal {
+            Some(proposal) => {
+                // If self does not hold the proposal with a similar block
+                // try to receive block
+                if proposal.block().id() != block_id {
+                    // Request proposal
+                    todo!()
+                }
+            },
+            None => {}
+        };
 
-        BlockInfo::new(Some(proposal.clone()), validators)
+        BlockInfo::new(proposal, validators)
     }
 }
 
@@ -218,16 +222,16 @@ impl Mempool {
     }
 
     /// Get block info to put in blockchain
-    pub fn get_validators(&self) -> Whiteroom<Validated, 33> {
+    pub fn get_validators(&self) -> Whiteroom<ValidatedWR, 33> {
         self.sync_lists().validators.clone()
     }
 
     /// Add validator to mempool
-    pub async fn add_validator(&self, validated: Validated) -> AgentResult<()> {
+    pub async fn add_validator(&self, validator: ValidatedWR) -> AgentResult<()> {
         let (is_consensus, can_consensus) = {
             let validators = &mut self.sync_lists().validators;
 
-            validators.add_member(validated)?;
+            validators.add_member(validator)?;
 
             (validators.is_consensus(), validators.can_consensus())
         };
@@ -248,7 +252,6 @@ impl Mempool {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap,
         future::Future,
         pin::Pin,
         sync::{Arc, Barrier, mpsc},
@@ -258,8 +261,7 @@ mod tests {
     };
 
     use marketplace_primitives::{
-        par_exec::WRVote,
-        sync_final::{Block, BlockBody, BlockHeader, Proposal, Proposer, Validated, Validator},
+        par_exec::WRVote, sync_final::{Block, BlockBody, BlockHeader, Proposal, Proposer, Validated, voter::validator::ValidatedWR},
     };
     use marketplace_wallet::Owner;
     use marketplace_wallet::voting::EXPECTED_VOTERS;
@@ -280,15 +282,17 @@ mod tests {
 
     fn proposal() -> Proposal {
         let owner = Owner::new_sig();
-        Proposal::new(Proposer::new(&owner, Block::genesis()), Default::default())
+        Proposal::new(&owner, Block::genesis())
     }
 
-    fn validated_for(proposer: &Proposer) -> Validated {
+    fn validated_for(proposer: &Proposer) -> ValidatedWR {
         let owner = Owner::new_sig();
         let header = proposer.block().header();
-        let validator = Validator::new(&owner,  *header);
-
-        Validated::new(validator, 1, HashMap::new())
+        let validated = Validated::new(&owner,  *header);
+        ValidatedWR {
+            validated,
+            subusers: 1
+        }
     }
 
     // A new mempool should contain no proposal to finalize.
@@ -406,23 +410,17 @@ mod tests {
         let mempool = Mempool::new();
         let first_owner = Owner::new_sig();
         let second_owner = Owner::new_sig();
-        let first = Proposal::new(
-            Proposer::new(&first_owner, Block::genesis()),
-            HashMap::new(),
-        );
-        let second = Proposal::new(
-            Proposer::new(&second_owner, Block::genesis()),
-            HashMap::new(),
-        );
+        let first = Proposal::new(&first_owner, Block::genesis());
+        let second = Proposal::new(&second_owner, Block::genesis());
         let second_pk = second_owner.pk().to_vec();
 
         mempool.add_proposal(first, 1).await;
         mempool.add_proposal(second, 1).await;
 
         let retrieved = mempool.get_proposal().expect("proposal should exist");
-        assert_eq!(retrieved.proposer().pk(), second_pk);
+        assert_eq!(retrieved.voter().pk(), second_pk);
         assert_eq!(
-            mempool.cmp_proposers(retrieved.proposer()),
+            mempool.cmp_proposers(retrieved.voter()),
             std::cmp::Ordering::Equal,
         );
     }
@@ -434,19 +432,18 @@ mod tests {
         let mempool = Mempool::new();
         let owner = Owner::new_sig();
 
-        let retained_proposer = Proposer::new(&owner, Block::genesis());
-        let retained_proposal = Proposal::new(retained_proposer.clone(), HashMap::new());
-        mempool.add_proposal(retained_proposal, 1).await;
+        let retained_proposal = Proposal::new(&owner, Block::genesis());
+        mempool.add_proposal(retained_proposal.clone(), 1).await;
         mempool
-            .add_validator(validated_for(&retained_proposer))
+            .add_validator(validated_for(&retained_proposal.voter()))
             .await
             .expect("retained validator should be accepted");
 
         let next_header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
         let next_block = Block::new(&next_header, BlockBody::new(Vec::new()));
-        let mismatched_proposer = Proposer::new(&owner, next_block);
+        let mismatched_proposal = Proposal::new(&owner, next_block);
         mempool
-            .add_validator(validated_for(&mismatched_proposer))
+            .add_validator(validated_for(&mismatched_proposal.voter()))
             .await
             .expect("mismatched validator should be accepted");
 
@@ -457,7 +454,7 @@ mod tests {
         assert!(
             validators
                 .members()
-                .all(|vote| vote.as_vote() == retained_proposer.block().id())
+                .all(|vote| vote.as_vote() == retained_proposal.voter().block().id())
         );
     }
 
@@ -466,8 +463,8 @@ mod tests {
     async fn duplicate_validator_is_rejected() {
         let mempool = Mempool::new();
         let owner = Owner::new_sig();
-        let proposer = Proposer::new(&owner, Block::genesis());
-        let validated = validated_for(&proposer);
+        let proposal = Proposal::new(&owner, Block::genesis());
+        let validated = validated_for(proposal.voter());
 
         mempool
             .add_validator(validated.clone())
@@ -487,18 +484,18 @@ mod tests {
     async fn add_validator_releases_sync_lock_before_notification_wait() {
         let mempool = Arc::new(Mempool::new());
         let owner = Owner::new_sig();
-        let proposer = Proposer::new(&owner, Block::genesis());
+        let proposal = Proposal::new(&owner, Block::genesis());
         let threshold = marketplace_helpers::functions::bft_thresh(EXPECTED_VOTERS);
 
         for _ in 0..threshold - 1 {
             mempool
-                .add_validator(validated_for(&proposer))
+                .add_validator(validated_for(proposal.voter()))
                 .await
                 .expect("validator should be accepted before consensus");
         }
 
         let notification_guard = mempool.notify.write().await;
-        let mut adding = Box::pin(mempool.add_validator(validated_for(&proposer)));
+        let mut adding = Box::pin(mempool.add_validator(validated_for(proposal.voter())));
 
         // Poll once to reach the consensus notification wait while the write
         // lock prevents notification access.
@@ -547,7 +544,7 @@ mod tests {
                 start.wait();
                 runtime.block_on(async {
                     let owner = Owner::new_sig();
-                    let proposer = Proposer::new(&owner, Block::genesis());
+                    let new_proposal = Proposal::new(&owner, Block::genesis());
                     let validator_votes =
                         marketplace_helpers::functions::bft_thresh(EXPECTED_VOTERS) as u64;
 
@@ -559,17 +556,18 @@ mod tests {
                             .await;
                         let _ = mempool.get_proposal();
                         mempool.update_subusers(1);
-                        let _ = mempool.cmp_proposers(&proposer);
+                        let _ = mempool.cmp_proposers(new_proposal.voter());
 
                         let validator_owner = Owner::new_sig();
-                        let validator =
-                            Validator::new(&validator_owner, *proposer.block().header());
+                        let validated =
+                            Validated::new(&validator_owner, *new_proposal.voter().block().header());
+                        
                         mempool
-                            .add_validator(Validated::new(
-                                validator,
-                                validator_votes,
-                                HashMap::new(),
-                            ))
+                            .add_validator(ValidatedWR {
+                                    validated,
+                                    subusers: validator_votes
+                                }
+                            )
                             .await
                             .expect("consensus validator should be accepted");
 

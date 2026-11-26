@@ -1,10 +1,5 @@
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    format,
-};
-
-use marketplace_helpers::objects::{AgentResult, ID, IdHash};
-use marketplace_wallet::{Key, Lock};
+use marketplace_primitives::{par_exec::{JobContract, ResultPtr, TxContract}, sync_final::{Proposal, Validated}};
+use marketplace_wallet::{Key};
 
 // Message has different variants for all types
 // This includes the following
@@ -13,35 +8,10 @@ use marketplace_wallet::{Key, Lock};
 // Block: To add a new Block to a job in the network,
 // Confirm: To confirm the chosen block.
 #[derive(Debug)]
-pub struct Message<T: IdHash> {
-    pub payload: T,
-    pub auth: HashMap<ID, Key>,
-}
-
-impl<T: IdHash> Message<T> {
-    pub fn authenticate(&self, lock: Lock) -> AgentResult<()> {
-        let Message { payload, auth } = self;
-
-        let Some(key) = auth.get(&lock.id()) else {
-            return Err(format!("Error: Key does not exist"));
-        };
-
-        lock.unlock(key, &payload.id())
-    }
-
-    pub fn new(payload: T) -> Self {
-        Self {
-            payload,
-            auth: HashMap::new(),
-        }
-    }
-
-    pub fn add_auth(&mut self, lock: Lock, key: Key) {
-        match self.auth.entry(lock.id()) {
-            Entry::Vacant(entry) => {
-                entry.insert(key);
-            }
-            Entry::Occupied(_) => {}
-        }
-    }
+pub enum Message {
+    Job(JobContract),
+    Result(ResultPtr, Key),
+    Tx(TxContract),
+    Proposal(Proposal),
+    Validator(Validated),
 }

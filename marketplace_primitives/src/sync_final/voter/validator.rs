@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::{
     functions,
@@ -30,7 +28,7 @@ pub struct Validator {
 
 impl Validator {
     /// Build a new validator using a block id
-    pub fn new(owner: &Owner, header: BlockHeader) -> Self {
+    fn new(owner: &Owner, header: BlockHeader) -> Self {
         let votingproof = voting::vrf(owner, ROLE, &header.id());
 
         Self {
@@ -40,7 +38,7 @@ impl Validator {
     }
 
     // Validator when there are no proposals
-    pub fn from_proposer(owner: &Owner, proposer: &Proposer) -> Self {
+    fn from_proposer(owner: &Owner, proposer: &Proposer) -> Self {
         Self::new(owner, *proposer.block().header())
     }
 
@@ -65,8 +63,12 @@ impl Voter for Validator {
         Lock::SIG(functions::hash(self.pk()))
     }
 
+    fn seed(&self) -> ID {
+        self.header.id()
+    }
+
     fn get_vrf_opt(&self) -> AgentResult<ID> {
-        let seed = self.header.prev();
+        let seed = self.seed();
 
         self.verify(&seed)
     }
@@ -77,38 +79,40 @@ impl Voter for Validator {
 }
 
 /// The `Validated` is the structure sent to the network to validate a
-/// proposed `BlockHeader`
-///
-/// The `Validated` struct is stored, but is only used to validate that a block is
-/// the appropiate next block in the chain.
+/// proposed `BlockHeader`.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct Validated {
     // Validator
     voter: Validator,
 
-    // Store subuser count
-    // to be used as a vote count in
-    // whiteroom
-    subusers: u64,
-
     // Authenticate Validated
-    auth: HashMap<ID, Key>,
+    auth: Key,
 }
 
 impl Validated {
     /// Create a new Validated using the block id and validator
-    pub fn new(validator: Validator, subusers: u64, auth: HashMap<ID, Key>) -> Self {
+    pub fn new(owner: &Owner, header: BlockHeader) -> Self {
+        let validator = Validator::new(owner, header);
+
+        let key = owner.sign(&validator.id());
         Self {
             voter: validator,
-            subusers,
-            auth,
+            auth: key,
         }
+    }
+
+    pub fn from_proposal(owner: &Owner, proposer: &Proposer) -> Self {
+        let validator = Validator::from_proposer(owner, proposer);
+
+        let key = owner.sign(&validator.id());
+
+        Self { voter: validator, auth: key }
     }
 }
 
 // Getter methods
 impl Validated {
-    pub fn validator(&self) -> &Validator {
+    pub fn voter(&self) -> &Validator {
         &self.voter
     }
 }
@@ -119,26 +123,30 @@ impl Verify for Validated {
     fn verify(&self) -> AgentResult<()> {
         let owner = self.voter.owner();
 
-        let Some(key) = self.auth.get(&owner.id()) else {
-            return Err(format!(
-                "Err: Key for Lock {} does not exist",
-                functions::from_bytes(&owner.id())
-            ));
-        };
-
-        owner.unlock(key, &self.validator().id())
+        owner.unlock(&self.auth, &self.voter().id())
     }
 }
 
-impl PartialEq for Validated {
+// Validated form to be stored in WhiteRoom
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
+pub struct ValidatedWR {
+    pub validated: Validated,
+
+    // Store subuser count
+    // to be used as a vote count in
+    // whiteroom
+    pub subusers: u64
+}
+
+impl PartialEq for ValidatedWR {
     fn eq(&self, other: &Self) -> bool {
-        self.id() == other.id()
+        self.validated.voter().id() == other.validated.voter().id()
     }
 }
 
-impl WRVote for Validated {
+impl WRVote for ValidatedWR {
     fn as_vote(&self) -> ID {
-        self.voter.header.id()
+        self.validated.voter.seed()
     }
 
     fn votes(&self) -> usize {
@@ -148,58 +156,23 @@ impl WRVote for Validated {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use marketplace_helpers::{objects::IdHash};
     use marketplace_wallet::Owner;
 
     use crate::{
-        Verify,
-        par_exec::WRVote,
-        sync_final::{Block, Proposer, Validated, Validator, voter::Voter},
+       sync_final::{Block, Validator, voter::Voter},
     };
 
-    // A validated vote should expose the validator and its declared vote weight.
+    // A validator's VRF proof should be verified against the block header ID used to create it.
     #[test]
-    fn validated_vote_exposes_validator_and_weight() {
+    fn validator_uses_header_id_as_vrf_seed() {
         let owner = Owner::new_sig();
-        let proposer = Proposer::new(&owner, Block::genesis());
-        let header = *proposer.block().header();
+        let block = Block::empty(Block::genesis().header());
+        let header = *block.header();
         let validator = Validator::new(&owner, header);
-        let vote_id = proposer.block().header().id();
-        let validated = Validated::new(validator, 4, HashMap::new());
 
-        assert_eq!(validated.validator().pk(), owner.pk());
-        assert_eq!(validated.as_vote(), vote_id);
-        assert_eq!(validated.votes(), 4);
-    }
-
-    // A validated vote should authenticate using a key associated with its validator lock.
-    #[test]
-    fn validated_vote_verifies_with_validator_authentication() {
-        let owner = Owner::new_sig();
-        let proposer = Proposer::new(&owner, Block::genesis());
-        let header = *proposer.block().header();
-        let validator = Validator::new(&owner, header);
-        let validator_id = validator.id();
-        let validator_lock = validator.owner();
-        let key = owner.sign(&validator_id);
-        let mut auth = HashMap::new();
-        auth.insert(validator_lock.id(), key);
-        let validated = Validated::new(validator, 1, auth);
-
-        assert!(validated.verify().is_ok());
-    }
-
-    // A validated vote without its validator key should fail structural verification.
-    #[test]
-    fn validated_vote_requires_validator_authentication() {
-        let owner = Owner::new_sig();
-        let proposer = Proposer::new(&owner, Block::genesis());
-        let header = *proposer.block().header();
-        let validator = Validator::new(&owner, header);
-        let validated = Validated::new(validator, 1, HashMap::new());
-
-        assert!(validated.verify().is_err());
+        assert_eq!(validator.seed(), header.id());
+        assert!(validator.get_vrf_opt().is_ok());
     }
 }

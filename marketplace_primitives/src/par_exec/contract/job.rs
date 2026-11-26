@@ -11,9 +11,7 @@ use marketplace_helpers::{
 use marketplace_wallet::{Key, Lock, crypto::Crypto};
 
 use crate::{
-    Verify,
-    par_exec::{ResultPtr, Tx, Whiteroom, WorkPtr},
-    sync_final::BlockHeader,
+    Verify, par_exec::{ResultPtr, Tx, TxOpt, Whiteroom, WorkPtr}, sync_final::BlockHeader,
 };
 
 /// Maximum whiteroom Size
@@ -27,8 +25,6 @@ const WHITEROOM_MAX: usize = functions::max_wr_size_from_expected(CONTRACT_WHITE
 pub struct JobContract {
     work: WorkPtr,
     output: Whiteroom<ResultPtr, WHITEROOM_MAX>,
-
-    // Transaction outputs gotten from workptr
     
 
     // Authenticate JobContract
@@ -135,6 +131,20 @@ impl JobContract {
     // Get auth
     pub fn auth(&self) -> &HashMap<ID, Key> {
         &self.auth
+    }
+
+    /// Unlock utxo given to it using auth
+    pub fn unlock_utxo(&self, utxo: &TxOpt) -> AgentResult<()> {
+        let lock = utxo.lock();
+
+        let Some(key) = self.auth.get(&lock.id()) else {
+            return Err(format!(
+                "Error: Tx Output {} not found.",
+                functions::from_bytes(&utxo.id())
+            ));
+        };
+
+        lock.unlock(key, &self.id())
     }
 }
 

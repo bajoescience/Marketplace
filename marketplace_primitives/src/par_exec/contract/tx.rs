@@ -2,12 +2,11 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use marketplace_helpers::objects::{AgentResult, ID, IdHash, WU};
+use marketplace_helpers::{objects::{AgentResult, ID, IdHash, WU}, functions};
 use marketplace_wallet::{Key, Lock, Owner};
 
 use crate::{
-    Verify,
-    par_exec::{Bill, Tx},
+    Verify, par_exec::{Bill, Tx, TxOpt},
 };
 
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
@@ -72,6 +71,20 @@ impl TxContract {
 
     pub fn auth(&self) -> &HashMap<ID, Key> {
         &self.auth
+    }
+
+    /// Unlock utxo given to it using auth
+    pub fn unlock_utxo(&self, utxo: &TxOpt) -> AgentResult<()> {
+        let lock = utxo.lock();
+
+        let Some(key) = self.auth.get(&lock.id()) else {
+            return Err(format!(
+                "Error: Tx Output {} not found.",
+                functions::from_bytes(&utxo.id())
+            ));
+        };
+
+        lock.unlock(key, &self.id())
     }
 }
 

@@ -11,22 +11,7 @@ use marketplace_helpers::{
     objects::{AgentResult, ID, IdHash, WU},
 };
 use marketplace_primitives::par_exec::{Contract, Tx, TxIdentifier, TxOpt, TxOptRef};
-use marketplace_wallet::{Key, Lock};
-
-// Helper function confirming utxo ownership
-pub fn confirm_utxo(utxo: &TxOpt, msg_id: &ID, auth: &HashMap<ID, Key>) -> AgentResult<()> {
-    // Ensure utxo owner consented
-    let owner = utxo.lock();
-
-    let Some(key) = auth.get(&owner.id()) else {
-        return Err(format!(
-            "Error: Tx Output {} not found.",
-            functions::from_bytes(&utxo.id())
-        ));
-    };
-
-    owner.unlock(key, msg_id)
-}
+use marketplace_wallet::{Lock};
 
 // Helper functin to revert utxo
 pub fn revert_utxo<B: Balances>(ref_opts: Vec<(TxOptRef, TxOpt)>, balances: &mut B) {
@@ -179,8 +164,6 @@ impl<B: Balances> State<B> {
     pub fn get_ref_opts(
         &mut self,
         tx: &Tx,
-        msg_id: &ID,
-        auth: &HashMap<ID, Key>,
     ) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
         let balances = self.get_tx_balances(tx)?;
 
@@ -203,11 +186,11 @@ impl<B: Balances> State<B> {
 
             ref_opts.push((*ipt, opt));
 
-            // Confirm output is signed by owner
-            if let Err(e) = confirm_utxo(&opt, msg_id, auth) {
-                revert_utxo(ref_opts, balances);
-                return Err(e);
-            };
+            // // Confirm output is signed by owner
+            // if let Err(e) = confirm_utxo(&opt, msg_id, auth) {
+            //     revert_utxo(ref_opts, balances);
+            //     return Err(e);
+            // };
         }
 
         // Check if sum of tx ipts and opts is equal
@@ -286,8 +269,6 @@ impl<B: Balances> State<B> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use marketplace_helpers::objects::{IdHash, WU};
     use marketplace_primitives::par_exec::{Tx, TxIdentifier, TxOpt, TxOptRef};
     use marketplace_wallet::Owner;
@@ -336,27 +317,6 @@ mod tests {
         );
     }
 
-    // UTXO confirmation should accept the owner's signature over the spending transaction ID.
-    #[test]
-    fn confirms_utxo_with_owner_signature() {
-        let owner = Owner::new_sig();
-        let output = TxOpt::new(owner.as_lock(), WU::GDC());
-        let message_id = [8; 32];
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&message_id));
-
-        assert!(confirm_utxo(&output, &message_id, &auth).is_ok());
-    }
-
-    // UTXO confirmation should reject an output whose owner has no authentication entry.
-    #[test]
-    fn rejects_utxo_without_owner_signature() {
-        let owner = Owner::new_sig();
-        let output = TxOpt::new(owner.as_lock(), WU::GDC());
-
-        assert!(confirm_utxo(&output, &[8; 32], &HashMap::new()).is_err());
-    }
-
     // Removing transaction inputs should preserve enough data to restore them after a failure.
     #[test]
     fn get_and_revert_transaction_inputs_restores_utxos() -> AgentResult<()> {
@@ -372,10 +332,7 @@ mod tests {
         );
         let mut state = State::<DefaultBalances>::new();
         state.get_mut_coin_balance_list().put(reference, output);
-        let mut auth = HashMap::new();
-        auth.insert(lock.id(), owner.sign(&tx.id()));
-
-        let removed = state.get_ref_opts(&tx, &tx.id(), &auth)?;
+        let removed = state.get_ref_opts(&tx)?;
         assert_eq!(removed.len(), 1);
         assert_eq!(state.get_gdc_balance(lock), WU::default());
 
@@ -384,14 +341,12 @@ mod tests {
         Ok(())
     }
 
-    // If a later input has an invalid signature, get_ref_opts must restore
-    // both that input and any earlier inputs it already removed. A subsequent
-    // attempt with valid signatures confirms that neither UTXO was lost.
+    // If the transaction's outputs do not conserve input value, get_ref_opts
+    // must restore every input already removed from state.
     #[test]
-    fn invalid_later_input_signature_restores_all_transaction_utxos() -> AgentResult<()> {
+    fn unbalanced_transaction_restores_all_inputs() -> AgentResult<()> {
         let first_owner = Owner::new_sig();
         let second_owner = Owner::new_sig();
-        let wrong_signer = Owner::new_sig();
         let first_lock = first_owner.as_lock();
         let second_lock = second_owner.as_lock();
         let refs = [TxOptRef::new([5; 32], 0), TxOptRef::new([6; 32], 0)];
@@ -403,7 +358,10 @@ mod tests {
             1,
             TxIdentifier::COIN,
             Some(refs.to_vec()),
-            Some(vec![TxOpt::new(first_lock, amounts[0] + amounts[1])]),
+            Some(vec![TxOpt::new(
+                first_lock,
+                amounts[0] + amounts[1] - WU::try_from(1).unwrap(),
+            )]),
         );
         let mut state = State::<DefaultBalances>::new();
         {
@@ -415,19 +373,17 @@ mod tests {
             }
         }
 
-        let mut invalid_auth = HashMap::new();
-        invalid_auth.insert(first_lock.id(), first_owner.sign(&tx.id()));
-        invalid_auth.insert(second_lock.id(), wrong_signer.sign(&tx.id()));
-
-        assert!(state.get_ref_opts(&tx, &tx.id(), &invalid_auth).is_err());
+        assert!(state.get_ref_opts(&tx).is_err());
         assert_eq!(state.get_gdc_balance(first_lock), amounts[0]);
         assert_eq!(state.get_gdc_balance(second_lock), amounts[1]);
 
-        let mut valid_auth = HashMap::new();
-        valid_auth.insert(first_lock.id(), first_owner.sign(&tx.id()));
-        valid_auth.insert(second_lock.id(), second_owner.sign(&tx.id()));
-        let reserved = state.get_ref_opts(&tx, &tx.id(), &valid_auth)?;
-
+        let balanced_tx = Tx::new(
+            1,
+            TxIdentifier::COIN,
+            Some(refs.to_vec()),
+            Some(vec![TxOpt::new(first_lock, amounts[0] + amounts[1])]),
+        );
+        let reserved = state.get_ref_opts(&balanced_tx)?;
         assert_eq!(reserved.len(), refs.len());
         assert_eq!(state.get_gdc_balance(first_lock), WU::default());
         assert_eq!(state.get_gdc_balance(second_lock), WU::default());

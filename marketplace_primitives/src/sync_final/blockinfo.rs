@@ -1,8 +1,10 @@
+use std::format;
+
 use borsh::{BorshDeserialize, BorshSerialize};
-use marketplace_helpers::{functions};
+use marketplace_helpers::{functions, objects::{AgentResult, IdHash}};
 
 use crate::{
-    par_exec::Whiteroom, sync_final::{Block, BlockHeader, Proposal, Validated, voter::Voter},
+    par_exec::Whiteroom, sync_final::{Block, BlockHeader, Proposal, voter::{Voter, validator::ValidatedWR}},
 };
 
 use marketplace_wallet::voting::EXPECTED_VOTERS;
@@ -19,13 +21,13 @@ const WHITEROOM_MAX: usize = functions::max_wr_size_from_expected(EXPECTED_VOTER
 #[derive(Debug, Clone, BorshSerialize, BorshDeserialize)]
 pub struct BlockInfo {
     proposal: Option<Proposal>,
-    validators: Whiteroom<Validated, WHITEROOM_MAX>,
+    validators: Whiteroom<ValidatedWR, WHITEROOM_MAX>,
 }
 
 impl BlockInfo {
     pub fn new(
         proposal: Option<Proposal>,
-        validators: Whiteroom<Validated, WHITEROOM_MAX>,
+        validators: Whiteroom<ValidatedWR, WHITEROOM_MAX>,
     ) -> Self {
         Self {
             proposal,
@@ -55,12 +57,37 @@ impl BlockInfo {
         self.validators()
             .winners()
             .next()
-            .map(|val| val.validator().header())
+            .map(|val| val.validated.voter().header())
     }
 
     // Get Validators
-    pub fn validators(&self) -> &Whiteroom<Validated, WHITEROOM_MAX> {
+    pub fn validators(&self) -> &Whiteroom<ValidatedWR, WHITEROOM_MAX> {
         &self.validators
+    }
+
+    pub fn verify(&self, prev_header: BlockHeader) -> AgentResult<()> {
+        let Some(header) = self.header() else {
+            return Err(format!(
+                "Error: Blockinfo validators are not in consensus"
+            ))
+        };
+
+        let block_id = match self.proposal() {
+            Some(proposal) => {
+                proposal.block().id()
+            },
+            None => {
+                Block::empty(&prev_header).id()
+            }
+        };
+
+        if block_id != header.id() {
+            return Err(format!(
+                "Error: Block does not match validator consensus"
+            ))
+        }
+
+        Ok(())
     }
 }
 
@@ -71,28 +98,26 @@ mod tests {
 
     use super::*;
     use std::{
-        collections::HashMap,
         sync::{mpsc, Arc, Barrier},
         thread,
         time::Duration,
     };
 
     use crate::{
-        par_exec::Whiteroom,
-        sync_final::{BlockBody, Proposer, Validator},
+        par_exec::Whiteroom, sync_final::{BlockBody, Validated},
     };
 
     fn blockinfo_with_validator_headers(
         proposal: Option<Proposal>,
         votes: &[(BlockHeader, u64)],
     ) -> BlockInfo {
-        let mut validators = Whiteroom::<Validated, WHITEROOM_MAX>::new();
+        let mut validators = Whiteroom::<ValidatedWR, WHITEROOM_MAX>::new();
 
         for (header, weight) in votes {
             let owner = Owner::new_sig();
-            let validator = Validator::new(&owner, *header);
+            let validated = Validated::new(&owner, *header);
             validators
-                .add_member(Validated::new(validator, *weight, HashMap::new()))
+                .add_member(ValidatedWR { validated, subusers: *weight })
                 .unwrap();
         }
 
@@ -103,18 +128,17 @@ mod tests {
         let proposer_owner = Owner::new_sig();
         let block = Block::genesis();
         let header = *block.header();
-        let proposer = Proposer::new(&proposer_owner, block);
-        let mut validators = Whiteroom::<Validated, 33>::new();
+        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
 
         for weight in weights {
             let owner = Owner::new_sig();
-            let validator = Validator::new(&owner, header);
+            let validated = Validated::new(&owner, header);
             validators
-                .add_member(Validated::new(validator, *weight, HashMap::new()))
+                .add_member(ValidatedWR { validated, subusers: *weight })
                 .unwrap();
         }
 
-        BlockInfo::new(Some(Proposal::new(proposer, HashMap::new())), validators)
+        BlockInfo::new(Some(Proposal::new(&proposer_owner, block)), validators)
     }
 
     // BlockInfo should expose the proposal's block and the full validator set.
@@ -124,7 +148,7 @@ mod tests {
         let block_id = info.proposal().unwrap().block().id();
 
         assert_eq!(info.block().unwrap().id(), block_id);
-        assert_eq!(info.proposal().unwrap().proposer().block().id(), block_id);
+        assert_eq!(info.proposal().unwrap().voter().block().id(), block_id);
         assert_eq!(info.validators().members().count(), 2);
         assert_eq!(info.validators().len(), 5);
         assert_eq!(*info.validators().winning_vote().unwrap().1, 5);
@@ -133,7 +157,7 @@ mod tests {
     // BlockInfo should retain the absence of a proposal.
     #[test]
     fn blockinfo_allows_no_proposal() {
-        let validators = Whiteroom::<Validated, 33>::new();
+        let validators = Whiteroom::<ValidatedWR, 33>::new();
         let info = BlockInfo::new(None, validators);
 
         assert!(info.proposal().is_none());
@@ -284,7 +308,7 @@ mod tests {
     // Serialization should preserve a BlockInfo without a proposal.
     #[test]
     fn blockinfo_without_proposal_serializes_round_trip() -> Result<(), std::io::Error> {
-        let info = BlockInfo::new(None, Whiteroom::<Validated, 33>::new());
+        let info = BlockInfo::new(None, Whiteroom::<ValidatedWR, 33>::new());
         let restored = BlockInfo::from_bytes(&IdHash::serialize(&info))?;
 
         assert!(restored.proposal().is_none());

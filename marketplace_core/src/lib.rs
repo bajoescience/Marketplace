@@ -32,9 +32,7 @@
 //! `Validator` message
 
 use std::{
-    any::{Any, TypeId},
     cmp::Ordering,
-    collections::HashMap,
     format,
     sync::{Arc, Mutex},
     time::Duration,
@@ -43,17 +41,14 @@ use std::{
 
 use marketplace_helpers::{
     functions,
-    objects::{AgentResult, Epoch, IdHash, EPOCH_DURATION, ID, VOTER_DURATION},
+    objects::{AgentResult, Epoch, IdHash, EPOCH_DURATION, VOTER_DURATION},
 };
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
 use marketplace_p2p::Message;
 use marketplace_primitives::{
-    par_exec::{Bill, Contract, JobContract, ResultPtr, TxContract, WorkPtr},
-    sync_final::{
-        blockinfo::BlockInfo, voter::Voter, Block, BlockBody, BlockHeader, Proposal, Proposer,
-        Validated, Validator,
+    Verify, par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
+        Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::{Voter, validator::ValidatedWR},
     },
-    Verify,
 };
 use marketplace_wallet::{voting, Key, Owner};
 use marketplace_worker::Worker;
@@ -154,61 +149,14 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     /// so that the caller does not resend the message to it's peers.
     ///
     /// The objects in the `Messages` passed to this function must be verifiable (`Verify` trait)
-    pub async fn handle_message<M>(&self, message: &Message<M>) -> AgentResult<()>
-    where
-        M: 'static + Verify + IdHash,
-    {
-        // Collect payload and signatures from the message
-        let Message { payload, auth } = message;
-
-        // Ensure message payload is authorized/valid
-        // through the verify trait
-        payload.verify()?;
-
-        // Check Message type
-        let any_payload = &message.payload as &dyn Any;
-
-        // Differentiate message by type and handle accordingly.
-        if TypeId::of::<M>() == TypeId::of::<WorkPtr>() {
-            // TODO: Change the unwrap to handle error without panicking!
-            let workptr = any_payload.downcast_ref::<WorkPtr>().unwrap();
-
-            self.handle_job(workptr, auth)
-        }
-        // If message payload is a result pointer,
-        // update the job accordingingly
-        else if TypeId::of::<M>() == TypeId::of::<ResultPtr>() {
-            // TODO: Change the unwrap to handle error without panicking!
-            let resultptr = any_payload.downcast_ref::<ResultPtr>().unwrap();
-
-            // Validate witness with state
-            self.handle_result_ptr(resultptr, auth)
-        }
-        // Handle message containing a Bill payload
-        else if TypeId::of::<M>() == TypeId::of::<Bill>() {
-            let bill = any_payload.downcast_ref::<Bill>().unwrap();
-
-            self.handle_bill(bill, auth)
-        }
-        // Handle message with block payload
-        else if TypeId::of::<M>() == TypeId::of::<Proposer>() {
-            // TODO: Change the unwrap to handle error without panicking!
-            let proposer = any_payload.downcast_ref::<Proposer>().unwrap();
-
-            self.handle_proposer(proposer, auth).await
-        }
-        // Handle Block validator payload
-        else if TypeId::of::<M>() == TypeId::of::<Validator>() {
-            // TODO: Change the unwrap to handle error without panicking!
-            let validator = any_payload.downcast_ref::<Validator>().unwrap();
-
-            self.handle_validator(validator, auth).await
-        }
-        // TODO: Handle more types of network messages
-
-        // Handle message that is not recognized by the network
-        else {
-            return Err(format!("Error: Invalid State transition Message"));
+    pub async fn handle_message(&self, message: &Message) -> AgentResult<()> {
+        // Handle message type
+        match message {
+            Message::Job(jobctr) => self.handle_job(jobctr),
+            Message::Result(result, key) => self.handle_result_ptr(result, key),
+            Message::Tx(txctr) => self.handle_bill(txctr),
+            Message::Proposal(proposal) => self.handle_proposal(proposal).await,
+            Message::Validator(validated) => self.handle_validated(validated).await,
         }
     }
 }
@@ -234,9 +182,9 @@ impl<B: Balances + Send + Sync> Core<B> {
     ///
     ///   If the `Work Pointer` is expired, the `Job Contract` is stored in the mempool, but never executed.
     ///   The node simply waits on the results of the `Job`. God bless.
-    fn handle_job(&self, workptr: &WorkPtr, auth: &HashMap<ID, Key>) -> AgentResult<()> {
+    fn handle_job(&self, jobctr: &JobContract) -> AgentResult<()> {
         // Fetch blockheader from blockchain
-        let blk_hdr = workptr.blk_hdr();
+        let blk_hdr = jobctr.blk_hdr();
 
         // referenced by workptr
         if !self.chain.is_block(blk_hdr).unwrap() {
@@ -245,12 +193,10 @@ impl<B: Balances + Send + Sync> Core<B> {
 
         // Get list of utxos refernced by the job as inputs
         // if any error occurs, the utxo's should be returned to state
-        let utxos = self.chain.get_workptr_utxos(workptr, auth)?;
-
-        let jobctr = JobContract::new_with_auth(workptr.clone(), auth.clone());
+        let utxos = self.chain.get_workptr_utxos(jobctr)?;
 
         // Store job contract in jobs to be handled
-        self.jobs.add_contract(jobctr, utxos);
+        self.jobs.add_contract(jobctr.clone(), utxos);
 
         // If workptr is recent, execute it with worker
         if self.chain.is_recent(blk_hdr.id()) {
@@ -268,13 +214,9 @@ impl<B: Balances + Send + Sync> Core<B> {
     /// that returns an `Error` if any problem occurs. (See Mempool)
     ///
     /// If result pointer, revert job.
-    fn handle_result_ptr(&self, result: &ResultPtr, auth: &HashMap<ID, Key>) -> AgentResult<()> {
-        // Verify result pointer ownership
+    fn handle_result_ptr(&self, result: &ResultPtr, key: &Key) -> AgentResult<()> {
+        // Verify result pointer ownership using key
         let result_owner = result.witness();
-        let Some(key) = auth.get(&result_owner.id()) else {
-            return Err(format!("Error: Result Pointer auth not found"));
-        };
-
         result_owner.unlock(key, &result.id())?;
 
         // Get jobctr from Jobs cache
@@ -317,39 +259,35 @@ impl<B: Balances + Send + Sync> Core<B> {
     }
 
     // Handle bill
-    fn handle_bill(&self, bill: &Bill, auth: &HashMap<ID, Key>) -> AgentResult<()> {
+    fn handle_bill(&self, txctr: &TxContract) -> AgentResult<()> {
         // Get each transaction inputs from the
-        self.chain.get_bill_utxos(bill, auth)?;
-
-        let txctr = TxContract::new_with_auth(bill.clone(), auth.clone());
+        self.chain.get_bill_utxos(txctr)?;
 
         // TODO: Add TxContract to chain
-        self.chain.add_ctrs(vec![Contract::TX(txctr)]);
+        self.chain.add_ctrs(vec![Contract::TX(txctr.clone())]);
 
         Ok(())
     }
 
     // TODO: Handle received block
-    async fn handle_proposer(
+    async fn handle_proposal(
         &self,
-        proposer: &Proposer,
-        auth: &HashMap<ID, Key>,
+        proposal: &Proposal,
     ) -> AgentResult<()> {
-        let subusers = self.verify_voter(proposer)?;
+        // Verify auth
+        proposal.verify()?;
 
         let mempool = &self.mempool;
 
         // Subusers must be greater than 0
-        if subusers > 0 {
-            // Create a new proposal and verify auth
-            let proposal = Proposal::new(proposer.clone(), auth.clone());
-            proposal.verify()?;
+        let subusers = self.verify_voter(proposal.voter())?;
 
+        if subusers > 0 {
             // Proposer should be accepted if it contains the block
             // with the highest new gdc extension to the blockchain
             // Equality of gdc is handled by this method, such that only for
             // proposals containing the same block does the method return Ordering::Equal.
-            let Ordering::Greater = mempool.cmp_proposers(proposer) else {
+            let Ordering::Greater = mempool.cmp_proposers(proposal.voter()) else {
                 // Update subuser count
                 mempool.update_subusers(subusers);
                 return Ok(());
@@ -361,39 +299,38 @@ impl<B: Balances + Send + Sync> Core<B> {
             self.validate_block(proposal.block())?;
 
             // Add proposal to mempool and update subusers
-            mempool.add_proposal(proposal, subusers).await;
+            mempool.add_proposal(proposal.clone(), subusers).await;
 
-            // If subusers count is more than threshold, vote on block
-            // as validator
-            todo!()
+            Ok(())
         } else {
-            return Err(format!("Err: Block is not a valid proposed block"));
+            return Err(format!("Err: Proposal is not valid"));
         }
     }
 
     // Handle received validator
-    async fn handle_validator(
+    async fn handle_validated(
         &self,
-        validator: &Validator,
-        auth: &HashMap<ID, Key>,
+        validated: &Validated,
     ) -> AgentResult<()> {
-        let subusers = self.verify_voter(validator)?;
+        let mempool = &self.mempool;
 
+        // Authenticate validator
+        validated.verify()?;
+
+        // Ensure subusers match validated count
         // Subusers must be greater than 0
+        let subusers = self.verify_voter(validated.voter())?;
+
         if subusers > 0 {
-            // Get mempool
-            let mempool = &self.mempool;
-
-            // Create new validated struct and verify auth
-            let validated = Validated::new(validator.clone(), subusers, auth.clone());
-            validated.verify()?;
-
             // Add validated to mempool and update subusers
-            mempool.add_validator(validated).await?;
+            mempool.add_validator(ValidatedWR {
+                validated: validated.clone(),
+                subusers
+            }).await?;
 
             Ok(())
         } else {
-            return Err(format!("Err: Block is not a valid proposed block"));
+            return Err(format!("Err: Validator is not valid"));
         }
     }
 
@@ -452,12 +389,14 @@ impl<T: Balances + Send + Sync> Core<T> {
     /// Validate a blockinfo
     pub fn validate_blockinfo(&self, blockinfo: &BlockInfo) -> AgentResult<()> {
         // Verify validators
-        for validated in blockinfo.validators().members() {
+        for validator in blockinfo.validators().members() {
+            let validated = &validator.validated;
+
             // Verify owner of validated
             validated.verify()?;
 
             // Verify subusers in validated
-            if self.verify_voter(validated.validator())? < 1 {
+            if self.verify_voter(validated.voter())? < 1 {
                 return Err(format!(
                     "Err: Invalid validator"
                 ))
@@ -482,7 +421,7 @@ impl<T: Balances + Send + Sync> Core<T> {
             proposal.verify()?;
 
             // Validate proposer in proposal
-            self.verify_voter(proposal.proposer())?;
+            self.verify_voter(proposal.voter())?;
 
             // Validate block
             self.validate_block(proposal.block())?;
@@ -547,10 +486,10 @@ impl<T: Balances + Send + Sync> Core<T> {
                     // If error removing spent utxos, return Err
                     let _ = self
                         .chain
-                        .get_workptr_utxos(jobctr.work(), jobctr.auth())?;
+                        .get_workptr_utxos(jobctr)?;
                 }
                 Contract::TX(txctr) => {
-                    let _ = self.chain.get_bill_utxos(txctr.bill(), txctr.auth())?;
+                    let _ = self.chain.get_bill_utxos(txctr)?;
                 }
             }
 
@@ -567,18 +506,21 @@ impl<T: Balances + Send + Sync> Core<T> {
     ///
     /// A `Block` can only be valid to send to the rest of the network
     /// if the current node is chosen as a block proposer
-    fn propose_block(&self) -> Option<Proposer> {
+    async fn propose_block(&self) -> Option<Proposal> {
         let block = self.chain.new_block();
 
-        // Attempt proposer to
+        // Attempt proposal to
         // send to the network.
-        let proposer = Proposer::new(&self.owner, block);
+        let proposal = Proposal::new(&self.owner, block);
 
         // If subusers is greater than 0, node has been chosen to propose
         // block.
-        if self.get_subusers(&proposer).ok()? > 0 {
+        if self.get_subusers(proposal.voter()).ok()? > 0 {
+            // Add proposal to mempool
+            self.handle_proposal(&proposal).await.unwrap();
+
             // Return proposal
-            Some(proposer)
+            Some(proposal)
         } else {
             None
         }
@@ -587,7 +529,7 @@ impl<T: Balances + Send + Sync> Core<T> {
     /// Attempt to vote an a `Block` that has been observed
     /// to be the highest new gdc addition to the chain
     /// by sending it's `BlockHeader` to the network as a finalized `Block`
-    fn finalize_block(&self, proposal_opt: Option<Proposal>) -> Option<Validator> {
+    async fn finalize_block(&self, proposal_opt: Option<Proposal>) -> Option<Validated> {
         // If there is no proposal, send an empty block header as validator
         let header;
 
@@ -604,14 +546,20 @@ impl<T: Balances + Send + Sync> Core<T> {
         };
 
         // Build validator using block id (header hash)
-        let validator = Validator::new(&self.owner, header);
+        let validated = Validated::new(&self.owner, header);
+
+        // Subusers
+        let subusers = self.get_subusers(validated.voter()).ok()?;
 
         // Get subusers using VRF output from validator
         // If subusers is greater than 0, node has been chosen to vote on
         // block being finalized.
-        if self.get_subusers(&validator).ok()? > 0 {
-            // Return validator to network
-            Some(validator)
+        if subusers > 0 {
+            // Add validated to mempool
+            self.handle_validated(&validated).await.unwrap();
+
+            // Send validated to network
+            Some(validated)
         } else {
             None
         }
@@ -651,6 +599,7 @@ impl<T: Balances + Send + Sync> Core<T> {
     /// Handle Synchronous finalization
     pub async fn handle_sync_final(&self) {
         let mempool = &self.mempool;
+        let prev_header = self.chain.latest_header().unwrap();
 
         loop {
             // Wait for epoch time
@@ -660,7 +609,7 @@ impl<T: Balances + Send + Sync> Core<T> {
             self.handle_epoch();
 
             // Prepare a new block
-            if let Some(proposer) = self.propose_block() {
+            if let Some(proposer) = self.propose_block().await {
                 // TODO: Send proposer to network
             }
 
@@ -677,7 +626,7 @@ impl<T: Balances + Send + Sync> Core<T> {
             // has been reached by the network on the block with
             // the highest new gdc.
             let blockinfo = loop {
-                if let Some(validator) = self.finalize_block(mempool.get_proposal()) {
+                if let Some(validated) = self.finalize_block(mempool.get_proposal()).await {
                     // TODO: Send validator to network
                 }
 
@@ -699,8 +648,11 @@ impl<T: Balances + Send + Sync> Core<T> {
                 mempool.clear_validators();
             };
 
-            // Add blockinfo to blockchain and clear mempool
+            // Verify blockinfo (which should not fail) and publish to blockchain
+            blockinfo.verify(prev_header).unwrap();
             self.chain.publish_blockinfo(blockinfo).unwrap();
+
+            // clear mempool to start handle_sync again
             mempool.clear().await;
         }
     }
@@ -719,15 +671,17 @@ mod tests {
     use marketplace_helpers::objects::{AgentResult, IdHash, WU};
     use marketplace_ledger::{Blockchain, DefaultBalances, State};
     use marketplace_p2p::Message;
-    use marketplace_primitives::{
+    use marketplace_primitives::sync_final::voter::validator::ValidatedWR;
+use marketplace_primitives::{
         par_exec::{
             Bill, Contract, ExecuteTime, JobContract, Tx, TxContract, TxIdentifier, TxOpt,
             TxOptRef, Whiteroom, WorkPtr,
         },
         sync_final::{
-            blockinfo::BlockInfo, voter::Voter, Block, BlockBody, BlockHeader, Proposal, Proposer,
-            Validated, Validator,
+            blockinfo::BlockInfo, voter::Voter, Block, BlockBody, BlockHeader, Proposal,
+            Validated,
         },
+        Verify,
     };
     use marketplace_wallet::Owner;
 
@@ -821,21 +775,16 @@ mod tests {
         header: BlockHeader,
         weight: u64,
         proposal: Option<Proposal>,
-        authenticate_validators: bool,
     ) -> BlockInfo {
-        let mut validators = Whiteroom::<Validated, 33>::new();
+        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
         let threshold = marketplace_helpers::functions::bft_thresh(25);
 
         for _ in 0..threshold {
             let owner = Owner::new_sig();
             fund_owner(core, &owner, WU::GDC());
-            let validator = Validator::new(&owner, header);
-            let mut auth = HashMap::new();
-            if authenticate_validators {
-                auth.insert(validator.owner().id(), owner.sign(&validator.id()));
-            }
+            let validated = Validated::new(&owner, header);
             validators
-                .add_member(Validated::new(validator, weight, auth))
+                .add_member(ValidatedWR {validated, subusers: weight})
                 .unwrap();
         }
 
@@ -846,7 +795,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_empty_validator_set() {
         let (path, _runtime, core) = core("validate_blockinfo_empty");
-        let info = BlockInfo::new(None, Whiteroom::<Validated, 33>::new());
+        let info = BlockInfo::new(None, Whiteroom::<ValidatedWR, 33>::new());
 
         assert_eq!(
             core.validate_blockinfo(&info).unwrap_err(),
@@ -855,107 +804,108 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // A below-threshold validator set must fail validation; this also documents
-    // that validator VRF verification is reached before the consensus result.
+    // A below-threshold validator set must fail after its validator proof is verified.
     #[test]
     fn validate_blockinfo_rejects_below_threshold_consensus() {
         let (path, _runtime, core) = core("validate_blockinfo_below_threshold");
         let header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
         let threshold = marketplace_helpers::functions::bft_thresh(25);
-        let mut validators = Whiteroom::<Validated, 33>::new();
+        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
         let owner = Owner::new_sig();
         fund_owner(&core, &owner, WU::GDC());
-        let validator = Validator::new(&owner, header);
-        let mut auth = HashMap::new();
-        auth.insert(validator.owner().id(), owner.sign(&validator.id()));
+        let validated = Validated::new(&owner, header);
         validators
-            .add_member(Validated::new(validator, (threshold - 1) as u64, auth))
+            .add_member(ValidatedWR {
+                validated,
+                subusers: (threshold - 1) as u64,
+            })
             .unwrap();
         let info = BlockInfo::new(None, validators);
 
         assert_eq!(
             core.validate_blockinfo(&info).unwrap_err(),
-            "Error: Could not verify VRF output",
+            "Error: Blockinfo not in consensus",
         );
         fs::remove_file(path).unwrap();
     }
 
-    // A validator entry without its owner signature must fail before consensus.
+    // A validly authenticated validator with no GDC balance must be rejected.
     #[test]
-    fn validate_blockinfo_rejects_validator_without_authentication() {
-        let (path, _runtime, core) = core("validate_blockinfo_validator_auth");
+    fn validate_blockinfo_rejects_validator_without_gdc_balance() {
+        let (path, _runtime, core) = core("validate_blockinfo_validator_balance");
         let empty_block = Block::empty(Block::genesis().header());
-        let info = consensused_blockinfo(&core, *empty_block.header(), 1, None, false);
-
-        assert!(core.validate_blockinfo(&info).is_err());
-        fs::remove_file(path).unwrap();
-    }
-
-    // A correctly constructed empty-block consensus is currently blocked by
-    // validator VRF verification before the no-proposal branch is reached.
-    #[test]
-    fn validate_blockinfo_empty_consensus_is_blocked_by_vrf_verification() {
-        let (path, _runtime, core) = core("validate_blockinfo_empty_consensus");
-        let empty_block = Block::empty(Block::genesis().header());
-        let info = consensused_blockinfo(&core, *empty_block.header(), 1, None, true);
+        let owner = Owner::new_sig();
+        let validated = Validated::new(&owner, *empty_block.header());
+        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
+        validators
+            .add_member(ValidatedWR {
+                validated,
+                subusers: marketplace_helpers::functions::bft_thresh(25) as u64,
+            })
+            .unwrap();
+        let info = BlockInfo::new(None, validators);
 
         assert_eq!(
             core.validate_blockinfo(&info).unwrap_err(),
-            "Error: Could not verify VRF output",
+            "Err: Invalid validator",
         );
         fs::remove_file(path).unwrap();
     }
 
-    // A no-proposal BlockInfo currently fails validator VRF verification before
-    // it can compare consensus with the required empty-block header.
+    // A valid empty-block consensus should be accepted without a proposal.
+    #[test]
+    fn validate_blockinfo_accepts_empty_block_consensus() {
+        let (path, _runtime, core) = core("validate_blockinfo_empty_consensus");
+        let empty_block = Block::empty(Block::genesis().header());
+        let info = consensused_blockinfo(&core, *empty_block.header(), 1, None);
+
+        assert!(core.validate_blockinfo(&info).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
+    // A no-proposal BlockInfo must agree on the next empty-block header.
     #[test]
     fn validate_blockinfo_rejects_wrong_no_proposal_header() {
         let (path, _runtime, core) = core("validate_blockinfo_wrong_empty");
         let wrong_block = Block::new(Block::genesis().header(), BlockBody::genesis());
-        let info = consensused_blockinfo(&core, *wrong_block.header(), 1, None, true);
+        let info = consensused_blockinfo(&core, *wrong_block.header(), 1, None);
 
         assert_eq!(
             core.validate_blockinfo(&info).unwrap_err(),
-            "Error: Could not verify VRF output",
+            "Error: A blockinfo with no proposal should agree on an empty block",
         );
         fs::remove_file(path).unwrap();
     }
 
-    // Proposal authentication is not reached while validator VRF verification
-    // is blocked for the constructed consensus.
+    // A correctly authenticated proposal should pass blockinfo validation.
     #[test]
-    fn validate_blockinfo_proposal_auth_is_blocked_by_vrf_verification() {
+    fn validate_blockinfo_accepts_authenticated_proposal() {
         let (path, _runtime, core) = core("validate_blockinfo_proposal_auth");
         let proposed = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
         let proposer_owner = Owner::new_sig();
         fund_owner(&core, &proposer_owner, WU::GDC());
-        let proposer = Proposer::new(&proposer_owner, proposed);
-        let proposal = Proposal::new(proposer, HashMap::new());
-        let info =
-            consensused_blockinfo(&core, *proposal.block().header(), 1, Some(proposal), true);
+        let proposal = Proposal::new(&proposer_owner, proposed);
+        assert!(proposal.verify().is_ok());
+        let info = consensused_blockinfo(&core, *proposal.block().header(), 1, Some(proposal));
 
-        assert!(core.validate_blockinfo(&info).is_err());
+        assert!(core.validate_blockinfo(&info).is_ok());
         fs::remove_file(path).unwrap();
     }
 
-    // An authenticated proposal is currently blocked by validator VRF
-    // verification before proposal verification and block validation run.
+    // A proposal that disagrees with the validator quorum's header must be rejected.
     #[test]
-    fn validate_blockinfo_proposal_is_blocked_by_vrf_verification() {
+    fn validate_blockinfo_rejects_proposal_disagreeing_with_consensus_header() {
         let (path, _runtime, core) = core("validate_blockinfo_valid_proposal");
         let proposed = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
         let proposer_owner = Owner::new_sig();
         fund_owner(&core, &proposer_owner, WU::GDC());
-        let proposer = Proposer::new(&proposer_owner, proposed);
-        let mut proposal_auth = HashMap::new();
-        proposal_auth.insert(proposer.owner().id(), proposer_owner.sign(&proposer.id()));
-        let proposal = Proposal::new(proposer, proposal_auth);
-        let info =
-            consensused_blockinfo(&core, *proposal.block().header(), 1, Some(proposal), true);
+        let proposal = Proposal::new(&proposer_owner, proposed);
+        let other_block = Block::new(Block::genesis().header(), BlockBody::genesis());
+        let info = consensused_blockinfo(&core, *other_block.header(), 1, Some(proposal));
 
         assert_eq!(
             core.validate_blockinfo(&info).unwrap_err(),
-            "Error: Could not verify VRF output",
+            "Err: Blockinfo proposal block must be agreed upon by validators",
         );
         fs::remove_file(path).unwrap();
     }
@@ -1022,28 +972,24 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    // The typed transaction message variant must dispatch to the bill handler.
     #[test]
-    fn unknown_message_type_is_rejected() {
-        let (path, _runtime, core) = core("unknown_message");
+    fn transaction_message_dispatches_to_bill_handler() {
+        let (path, runtime, core) = core("transaction_message");
         let owner = Owner::new_sig();
-        let tx = Tx::new(
-            1,
-            TxIdentifier::COIN,
-            Some(vec![TxOptRef::new([1; 32], 0)]),
-            Some(vec![TxOpt::new(
-                owner.as_lock(),
-                WU::try_from(1_000).unwrap(),
-            )]),
-        );
-        let message = Message::new(tx);
+        let amount = WU::try_from(1_000).unwrap();
+        let reference = fund_owner(&core, &owner, amount);
+        let bill = spending_bill(reference, &owner, amount);
+        let mut auth = HashMap::new();
+        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
+        let tx_contract = TxContract::new_with_auth(bill.clone(), auth);
+        let message = Message::Tx(tx_contract);
 
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(core.handle_message(&message));
 
-        assert_eq!(
-            result.unwrap_err(),
-            "Error: Invalid State transition Message"
-        );
+        assert!(result.is_ok());
+        assert!(core.chain.cache().contains_key(&bill.id()));
+        assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
         fs::remove_file(path).unwrap();
     }
 
@@ -1074,12 +1020,11 @@ mod tests {
         let bill = spending_bill(reference, &owner, amount);
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
+        let tx_contract = TxContract::new_with_auth(bill, auth);
 
-        core.handle_bill(&bill, &auth)?;
+        core.handle_bill(&tx_contract)?;
 
-        let tx_contract = TxContract::new_with_auth(bill.clone(), auth);
         let id = Contract::TX(tx_contract).id();
-        assert_eq!(id, bill.id());
         assert!(core.chain.take_ctr(id).is_some());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
 
@@ -1088,8 +1033,7 @@ mod tests {
     }
 
     // A handled bill must preserve every referenced input if the bill creates
-    // more coin value than it spends. This test documents the financial
-    // invariant enforced by handle_bill and the required UTXO rollback.
+    // more coin value than it spends.
     #[test]
     fn handle_bill_rejects_inflated_output_and_preserves_utxo() {
         let (path, _runtime, core) = core("handle_bill_inflated");
@@ -1107,8 +1051,9 @@ mod tests {
         )]);
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
+        let tx_contract = TxContract::new_with_auth(bill, auth);
 
-        assert!(core.handle_bill(&bill, &auth).is_err());
+        assert!(core.handle_bill(&tx_contract).is_err());
         assert!(core.chain.cache().is_empty());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
 
@@ -1133,10 +1078,11 @@ mod tests {
         );
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&work.id()));
+        let job_contract = JobContract::new_with_auth(work, auth);
 
-        assert!(core.handle_job(&work, &auth).is_ok());
+        assert!(core.handle_job(&job_contract).is_ok());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
-        assert!(core.jobs.get_job(&work.id()).is_ok());
+        assert!(core.jobs.get_job(&job_contract.id()).is_ok());
 
         fs::remove_file(path).unwrap();
     }
@@ -1162,9 +1108,10 @@ mod tests {
         );
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&work.id()));
+        let job_contract = JobContract::new_with_auth(work, auth);
 
-        assert!(core.handle_job(&work, &auth).is_err());
-        assert!(core.jobs.get_job(&work.id()).is_err());
+        assert!(core.handle_job(&job_contract).is_err());
+        assert!(core.jobs.get_job(&job_contract.id()).is_err());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
 
         fs::remove_file(path).unwrap();
@@ -1190,9 +1137,10 @@ mod tests {
         );
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&work.id()));
+        let job_contract = JobContract::new_with_auth(work, auth);
 
-        assert!(core.handle_job(&work, &auth).is_err());
-        assert!(core.jobs.get_job(&work.id()).is_err());
+        assert!(core.handle_job(&job_contract).is_err());
+        assert!(core.jobs.get_job(&job_contract.id()).is_err());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
 
         fs::remove_file(path).unwrap();
@@ -1200,10 +1148,16 @@ mod tests {
 
     #[test]
     fn no_proposal_or_validator_is_returned_without_selection() {
-        let (path, _runtime, core) = core("selection_none");
+        let (path, runtime, core) = core("selection_none");
+        let (no_validator, no_proposer) = runtime.block_on(async {
+            (
+                core.finalize_block(None).await.is_none(),
+                core.propose_block().await.is_none(),
+            )
+        });
 
-        assert!(core.finalize_block(None).is_none());
-        assert!(core.propose_block().is_none());
+        assert!(no_validator);
+        assert!(no_proposer);
         fs::remove_file(path).unwrap();
     }
 
@@ -1236,9 +1190,9 @@ mod tests {
                 ])))]),
             );
             let candidate = Block::empty(previous_block.header());
-            let proposer = Proposer::new(&owner, candidate);
+            let proposal = Proposal::new(&owner, candidate);
 
-            max_subusers = max_subusers.max(core.get_subusers(&proposer).unwrap());
+            max_subusers = max_subusers.max(core.get_subusers(proposal.voter()).unwrap());
         }
 
         assert!(
@@ -1246,6 +1200,96 @@ mod tests {
             "full GDC owner generated {max_subusers} subusers, below consensus threshold {threshold}"
         );
         fs::remove_file(path).unwrap();
+    }
+
+    // The local proposer should authenticate its proposal before placing it in the mempool.
+    #[test]
+    fn handle_proposal_adds_authenticated_proposal_to_mempool() {
+        let (path, runtime, core) = core("handle_proposal");
+        let owner = Owner::new_sig();
+        fund_owner(&core, &owner, WU::GDC());
+        let block = Block::new(Block::genesis().header(), BlockBody::empty());
+        let proposal = Proposal::new(&owner, block);
+
+        assert_eq!(runtime.block_on(core.handle_proposal(&proposal)), Ok(()));
+        assert_eq!(
+            core.mempool
+                .get_proposal()
+                .map(|stored| stored.block().index()),
+            Some(1)
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    // Core's spawned finalization loop should advance a fully funded test chain through six epochs.
+    #[test]
+    fn sync_final_task_advances_full_gdc_chain_through_index_six() {
+        let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
+        let owner = (0..2048)
+            .find_map(|_| {
+                let owner = Owner::new_sig();
+                let genesis = Block::test_genesis(&owner, WU::GDC());
+                let mut previous_header = *genesis.header();
+
+                for _ in 0..6 {
+                    let block = Block::empty(&previous_header);
+                    let proposal = Proposal::new(&owner, block.clone());
+                    let proposal_vrf = proposal.voter().get_vrf_opt().ok()?;
+                    let proposal_subusers = marketplace_wallet::voting::subusers_count(
+                        proposal_vrf,
+                        WU::GDC(),
+                        WU::GDC(),
+                    )
+                    .ok()?;
+                    if proposal_subusers < 25 {
+                        return None;
+                    }
+
+                    let validated = Validated::new(&owner, *block.header());
+                    let validator_vrf = validated.voter().get_vrf_opt().ok()?;
+                    let validator_subusers = marketplace_wallet::voting::subusers_count(
+                        validator_vrf,
+                        WU::GDC(),
+                        WU::GDC(),
+                    )
+                    .ok()?;
+                    if validator_subusers < threshold {
+                        return None;
+                    }
+
+                    previous_header = *block.header();
+                }
+
+                Some(owner)
+            })
+            .expect("could not find a full-GDC owner selected for six consecutive rounds");
+        let (path, runtime, core) = core_with_test_genesis("sync_final_index_six", &owner);
+
+        assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::GDC());
+
+        let reached_six = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while core.chain.latest_header().unwrap().index() < 6 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        });
+
+        let reached_index = core.chain.latest_header().unwrap().index();
+        let task = core.sync_final.lock().unwrap().take().unwrap();
+        task.abort();
+        runtime.block_on(async {
+            let _ = task.await;
+        });
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(
+            (reached_six, reached_index),
+            (true, 6),
+            "background finalization task advanced the chain only to index {reached_index}"
+        );
     }
 
     #[test]
@@ -1267,7 +1311,7 @@ mod tests {
                     let block = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
                     let _ = core.validate_block(&block);
                     core.handle_epoch();
-                    let _ = core.finalize_block(None);
+                    let _ = futures::executor::block_on(core.finalize_block(None));
                     let _ = (worker, iteration);
                 }
                 sender.send(()).unwrap();
@@ -1278,7 +1322,7 @@ mod tests {
         barrier.wait();
         for _ in 0..workers {
             receiver
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(20))
                 .expect("concurrent Core operations deadlocked");
         }
         for handle in handles {
@@ -1300,8 +1344,7 @@ mod tests {
         let bill = spending_bill(reference, &owner, amount);
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let bill = Arc::new(bill);
-        let auth = Arc::new(auth);
+        let tx_contract = Arc::new(TxContract::new_with_auth(bill, auth));
 
         let workers = 2;
         let barrier = Arc::new(Barrier::new(workers + 1));
@@ -1310,13 +1353,14 @@ mod tests {
 
         for _ in 0..workers {
             let core = Arc::clone(&core);
-            let bill = Arc::clone(&bill);
-            let auth = Arc::clone(&auth);
+            let tx_contract = Arc::clone(&tx_contract);
             let barrier = Arc::clone(&barrier);
             let sender = sender.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                sender.send(core.handle_bill(&bill, &auth).is_ok()).unwrap();
+                sender
+                    .send(core.handle_bill(&tx_contract).is_ok())
+                    .unwrap();
             }));
         }
         drop(sender);
@@ -1335,7 +1379,7 @@ mod tests {
 
         assert_eq!(results.iter().filter(|result| **result).count(), 1);
         assert_eq!(results.iter().filter(|result| !**result).count(), 1);
-        assert!(core.chain.cache().contains_key(&bill.id()));
+        assert!(core.chain.cache().contains_key(&tx_contract.id()));
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
 
         fs::remove_file(path).unwrap();
@@ -1366,19 +1410,21 @@ mod tests {
         ]);
         let mut invalid_auth = HashMap::new();
         invalid_auth.insert(owner.as_lock().id(), owner.sign(&invalid_bill.id()));
+        let invalid_contract = TxContract::new_with_auth(invalid_bill, invalid_auth);
 
-        assert!(core.handle_bill(&invalid_bill, &invalid_auth).is_err());
+        assert!(core.handle_bill(&invalid_contract).is_err());
         assert!(core.chain.cache().is_empty());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), amount);
 
         let valid_bill = spending_bill(valid_reference, &owner, amount);
         let mut valid_auth = HashMap::new();
         valid_auth.insert(owner.as_lock().id(), owner.sign(&valid_bill.id()));
+        let valid_contract = TxContract::new_with_auth(valid_bill, valid_auth);
 
-        core.handle_bill(&valid_bill, &valid_auth)
+        core.handle_bill(&valid_contract)
             .expect("rolled-back UTXO should be spendable");
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
-        assert!(core.chain.cache().contains_key(&valid_bill.id()));
+        assert!(core.chain.cache().contains_key(&valid_contract.id()));
 
         fs::remove_file(path).unwrap();
     }

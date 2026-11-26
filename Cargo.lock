@@ -1622,6 +1622,7 @@ dependencies = [
  "borsh",
  "hex",
  "marketplace_helpers",
+ "marketplace_primitives",
  "marketplace_wallet",
 ]
 

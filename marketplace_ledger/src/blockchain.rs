@@ -4,8 +4,7 @@ use marketplace_helpers::{
 };
 
 use marketplace_primitives::{
-    par_exec::{Bill, Contract, TxOpt, TxOptRef, WorkPtr},
-    sync_final::{blockinfo::BlockInfo, Block, BlockBody, BlockHeader},
+    par_exec::{Contract, JobContract, Tx, TxContract, TxOpt, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader, blockinfo::BlockInfo},
 };
 
 use std::{
@@ -30,9 +29,9 @@ const INDEXES: TableDefinition<Epoch, &[u8]> = TableDefinition::new("indexes");
 /// total goldcoin in chain ("gdc": [u8; 16])
 const METADATA: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata");
 
-use marketplace_wallet::{Key, Lock};
+use marketplace_wallet::{Lock};
 
-use crate::{state, Balances, State};
+use crate::{Balances, State};
 
 // # Blockchain
 // Store list of `Blocks`
@@ -185,8 +184,7 @@ impl<B: Balances> Blockchain<B> {
     // Try to take input UTXO's for jobcontracts
     pub fn get_workptr_utxos(
         &self,
-        workptr: &WorkPtr,
-        auth: &HashMap<ID, Key>,
+        jobctr: &JobContract,
     ) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
         // Get goldcoin utxo list, which is the only currency that work can be done with
         let mut state = self.state();
@@ -195,7 +193,7 @@ impl<B: Balances> Blockchain<B> {
         // List of utxos
         let mut ref_opts: Vec<(TxOptRef, TxOpt)> = Vec::new();
 
-        for utxo_ref in workptr.ipts() {
+        for utxo_ref in jobctr.work().ipts() {
             // Ensure utxo exists
             let Some(utxo) = balances.get(*utxo_ref) else {
                 // If utxo does not exist revert state
@@ -210,7 +208,7 @@ impl<B: Balances> Blockchain<B> {
             // Add utxo to removed utxos
             ref_opts.push((utxo_ref.clone(), utxo));
 
-            if let Err(e) = state::confirm_utxo(&utxo, &workptr.id(), auth) {
+            if let Err(e) = jobctr.unlock_utxo(&utxo) {
                 // Revert removed utxos
                 state.revert_jobctr_utxos(ref_opts);
                 return Err(e);
@@ -224,7 +222,7 @@ impl<B: Balances> Blockchain<B> {
                 |acc, (_, opt)| acc + opt.amount()
             );
 
-        if ipt_sum != workptr.work_size().into() {
+        if ipt_sum != jobctr.work().work_size().into() {
             // Revert removed utxos
             state.revert_jobctr_utxos(ref_opts);
             return Err(format!(
@@ -236,6 +234,9 @@ impl<B: Balances> Blockchain<B> {
     }
 
     
+    /// Revert jobcontract utxos from lib.rs
+    /// Never use this in blockchain.rs which can easily
+    /// cause deadlock 
     pub fn revert_jobctr_utxos(&self, utxos: Vec<(TxOptRef, TxOpt)>) {
         let mut state = self.state();
         state.revert_jobctr_utxos(utxos);
@@ -243,7 +244,7 @@ impl<B: Balances> Blockchain<B> {
 
     // Subtracts transaction inputs from the global state
     // If inputs could not be found, a double spend error is assumed.
-    pub fn get_bill_utxos(&self, bill: &Bill, auth: &HashMap<ID, Key>) -> AgentResult<()> {
+    pub fn get_bill_utxos(&self, txctr: &TxContract) -> AgentResult<()> {
         // Get mutable state
         let mut state = self.state();
 
@@ -254,25 +255,40 @@ impl<B: Balances> Blockchain<B> {
         // rollback occurs, it can be referenced
         let mut tx_ref_opts = Vec::new();
 
-        for tx in bill.get_txs().iter() {
+        for tx in txctr.get_txs().iter() {
             // Try to get ref opts for txs
-            match state.get_ref_opts(tx, &bill.id(), auth) {
+            match state.get_ref_opts(tx) {
                 Ok(ref_opts) => {
-                    // TODO: Check ipts owners consented
                     // Store tx opts
-                    tx_ref_opts.push((tx, ref_opts));
+                    tx_ref_opts.push((tx, ref_opts.clone()));
+
+                    // Check if txctr owns utxos
+                    for (_, utxo) in ref_opts {
+                        if let Err(e) = txctr.unlock_utxo(&utxo) {
+                            self.revert_txctr_utxos(tx_ref_opts, &mut state);
+                            return Err(e);
+                        }
+                    }
                 }
                 Err(e) => {
                     // Revert state changes
-                    for (tx, ref_opts) in tx_ref_opts.into_iter() {
-                        state.revert_ref_opts(tx, ref_opts);
-                    }
+                    self.revert_txctr_utxos(tx_ref_opts, &mut state);
                     return Err(e);
                 }
             };
         }
 
         Ok(())
+    }
+
+    fn revert_txctr_utxos(
+        &self, 
+        tx_ref_opts: Vec<(&Tx, Vec<(TxOptRef, TxOpt)>)>, 
+        state: &mut MutexGuard<'_, State<B>>
+    ) {
+        for (tx, ref_opts) in tx_ref_opts {
+            state.revert_ref_opts(tx, ref_opts);
+        }
     }
 }
 
@@ -594,8 +610,7 @@ mod tests {
     use marketplace_primitives::{
         par_exec::{
             Bill, ExecuteTime, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr,
-        },
-        sync_final::{Proposal, Proposer, Validated, Validator},
+        }, sync_final::{Proposal, Validated, voter::validator::ValidatedWR},
     };
     use marketplace_wallet::Owner;
     use std::{
@@ -621,17 +636,16 @@ mod tests {
 
     fn blockinfo(block: Block) -> BlockInfo {
         let owner = Owner::new_sig();
-        let proposer = Proposer::new(&owner, block);
-        let proposal = Proposal::new(proposer, HashMap::new());
+        let proposal = Proposal::new(&owner, block);
         let header = *proposal.block().header();
         let validator_owner = Owner::new_sig();
-        let validator = Validator::new(&validator_owner, header);
-        let mut validators = Whiteroom::<Validated, 33>::new();
+        let validated = Validated::new(&validator_owner, header);
+        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
         
         // A 33-member-capacity room expects 25 voters and requires 17 votes
         // for consensus, so this single weighted validator makes header() return Some.
         validators
-            .add_member(Validated::new(validator, 17, HashMap::new()))
+            .add_member(ValidatedWR {validated, subusers: 17 })
             .unwrap();
 
         BlockInfo::new(Some(proposal), validators)
@@ -865,8 +879,9 @@ mod tests {
         let bill = Bill::new(vec![first, second]);
         let mut auth = HashMap::new();
         auth.insert(lock.id(), owner.sign(&bill.id()));
+        let txctr = TxContract::new_with_auth(bill, auth);
 
-        let err = chain.get_bill_utxos(&bill, &auth).unwrap_err();
+        let err = chain.get_bill_utxos(&txctr).unwrap_err();
         assert!(err.contains("could not be found"));
         assert_eq!(chain.gdc_balance(lock), first_output.amount());
 
@@ -905,8 +920,9 @@ mod tests {
         let bill = Bill::new(vec![tx]);
         let mut auth = HashMap::new();
         auth.insert(lock.id(), owner.sign(&bill.id()));
+        let txctr = TxContract::new_with_auth(bill, auth);
 
-        let err = chain.get_bill_utxos(&bill, &auth).unwrap_err();
+        let err = chain.get_bill_utxos(&txctr).unwrap_err();
         assert!(err.contains("ipts and opts not equal"));
         assert_eq!(chain.gdc_balance(lock), input_amount);
 
@@ -953,8 +969,9 @@ mod tests {
         let bill = Bill::new(vec![valid, inflated]);
         let mut auth = HashMap::new();
         auth.insert(lock.id(), owner.sign(&bill.id()));
+        let txctr = TxContract::new_with_auth(bill, auth);
 
-        let err = chain.get_bill_utxos(&bill, &auth).unwrap_err();
+        let err = chain.get_bill_utxos(&txctr).unwrap_err();
         assert!(err.contains("ipts and opts not equal"));
         assert_eq!(chain.gdc_balance(lock), first_amount + second_amount);
 
@@ -999,8 +1016,9 @@ mod tests {
         let bill = Bill::new(vec![first, second]);
         let mut auth = HashMap::new();
         auth.insert(lock.id(), owner.sign(&bill.id()));
+        let txctr = TxContract::new_with_auth(bill, auth);
 
-        let err = chain.get_bill_utxos(&bill, &auth).unwrap_err();
+        let err = chain.get_bill_utxos(&txctr).unwrap_err();
         assert!(err.contains("Tx Output"));
         assert_eq!(chain.gdc_balance(lock), first_output.amount());
         assert_eq!(
@@ -1049,8 +1067,9 @@ mod tests {
         let bill = Bill::new(transactions);
         let mut auth = HashMap::new();
         auth.insert(lock.id(), owner.sign(&bill.id()));
+        let txctr = TxContract::new_with_auth(bill, auth);
 
-        chain.get_bill_utxos(&bill, &auth)?;
+        chain.get_bill_utxos(&txctr)?;
         assert_eq!(chain.gdc_balance(lock), WU::default());
 
         fs::remove_file(path)?;
@@ -1092,8 +1111,9 @@ mod tests {
         );
         let mut auth = HashMap::new();
         auth.insert(lock.id(), owner.sign(&work.id()));
+        let jobctr = JobContract::new_with_auth(work, auth);
 
-        let err = chain.get_workptr_utxos(&work, &auth).unwrap_err();
+        let err = chain.get_workptr_utxos(&jobctr).unwrap_err();
         assert!(err.contains("Tx Output"));
         assert_eq!(chain.gdc_balance(lock), outputs[0].amount());
         assert_eq!(
@@ -1138,15 +1158,17 @@ mod tests {
         let mut invalid_auth = HashMap::new();
         invalid_auth.insert(first_lock.id(), first_owner.sign(&work.id()));
         invalid_auth.insert(second_lock.id(), wrong_signer.sign(&work.id()));
+        let invalid_job = JobContract::new_with_auth(work.clone(), invalid_auth);
 
-        assert!(chain.get_workptr_utxos(&work, &invalid_auth).is_err());
+        assert!(chain.get_workptr_utxos(&invalid_job).is_err());
         assert_eq!(chain.gdc_balance(first_lock), amount);
         assert_eq!(chain.gdc_balance(second_lock), amount);
 
         let mut valid_auth = HashMap::new();
         valid_auth.insert(first_lock.id(), first_owner.sign(&work.id()));
         valid_auth.insert(second_lock.id(), second_owner.sign(&work.id()));
-        let reserved = chain.get_workptr_utxos(&work, &valid_auth)?;
+        let valid_job = JobContract::new_with_auth(work, valid_auth);
+        let reserved = chain.get_workptr_utxos(&valid_job)?;
 
         assert_eq!(reserved.len(), refs.len());
         assert_eq!(chain.gdc_balance(first_lock), WU::default());
@@ -1189,8 +1211,9 @@ mod tests {
         );
         let mut auth = HashMap::new();
         auth.insert(lock.id(), owner.sign(&work.id()));
+        let jobctr = JobContract::new_with_auth(work, auth);
 
-        let err = chain.get_workptr_utxos(&work, &auth).unwrap_err();
+        let err = chain.get_workptr_utxos(&jobctr).unwrap_err();
         assert!(err.contains("work size"));
         assert_eq!(
             chain.gdc_balance(lock),
@@ -1234,8 +1257,9 @@ mod tests {
         );
         let mut auth = HashMap::new();
         auth.insert(lock.id(), owner.sign(&work.id()));
+        let jobctr = JobContract::new_with_auth(work, auth);
 
-        let removed = chain.get_workptr_utxos(&work, &auth)?;
+        let removed = chain.get_workptr_utxos(&jobctr)?;
         assert_eq!(removed.len(), refs.len());
         assert_eq!(chain.gdc_balance(lock), WU::default());
 

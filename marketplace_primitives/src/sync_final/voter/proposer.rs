@@ -1,5 +1,3 @@
-use std::{collections::HashMap, format};
-
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::{
     functions,
@@ -28,7 +26,7 @@ pub struct Proposer {
 
 impl Proposer {
     /// Build a new proposal using the previous block id
-    pub fn new(owner: &Owner, block: Block) -> Self {
+    fn new(owner: &Owner, block: Block) -> Self {
         // The seed is gotten from the previous block hash
         let seed = block.header().prev();
 
@@ -66,8 +64,13 @@ impl Voter for Proposer {
         Lock::SIG(functions::hash(self.pk()))
     }
 
+    // Get proposer seed
+    fn seed(&self) -> ID {
+        self.block.header().prev()
+    }
+
     fn get_vrf_opt(&self) -> AgentResult<ID> {
-        let seed = self.block.header().prev();
+        let seed = self.seed();
 
         self.verify(&seed)
     }
@@ -80,7 +83,7 @@ impl Voter for Proposer {
 // Verify proposer used block id as seed, and that the proposer is valid
 impl Verify for Proposer {
     fn verify(&self) -> AgentResult<()> {
-        let seed = self.block.header().prev();
+        let seed = self.seed();
 
         self.verify(&seed)?;
         Ok(())
@@ -92,43 +95,41 @@ pub struct Proposal {
     voter: Proposer,
 
     // Authenticate proposer
-    auth: HashMap<ID, Key>,
+    auth: Key,
 }
 
 impl Proposal {
-    pub fn new(proposer: Proposer, auth: HashMap<ID, Key>) -> Self {
+    pub fn new(owner: &Owner, block: Block) -> Self {
+        let proposer = Proposer::new(owner, block);
+
+        let auth = owner.sign(&proposer.id());
+
+
         Self {
             voter: proposer,
-            auth,
+            auth
         }
     }
 }
 
 // Getter methods
 impl Proposal {
-    pub fn proposer(&self) -> &Proposer {
+    pub fn voter(&self) -> &Proposer {
         &self.voter
     }
 
     pub fn block(&self) -> &Block {
-        self.proposer().block()
+        self.voter().block()
     }
 }
 
 // Verify proposal was signed by proposer owner
 impl Verify for Proposal {
     fn verify(&self) -> AgentResult<()> {
-        let owner = self.proposer().owner();
+        let owner = self.voter().owner();
 
-        // Get key from auth map
-        let Some(key) = self.auth.get(&owner.id()) else {
-            return Err(format!(
-                "Err: Key for Lock {} does not exist",
-                functions::from_bytes(&owner.id())
-            ));
-        };
-
-        owner.unlock(key, &self.proposer().id())
+        // Get key and unlock
+        owner.unlock(&self.auth, &self.voter().id())
     }
 }
 
@@ -163,10 +164,9 @@ mod tests {
         let owner = Owner::new_sig();
         let block = Block::genesis();
         let expected_id = block.id();
-        let proposer = Proposer::new(&owner, block);
-        let proposal = Proposal::new(proposer, Default::default());
+        let proposal = Proposal::new(&owner, block);
 
         assert_eq!(proposal.block().id(), expected_id);
-        assert_eq!(proposal.proposer().block().id(), expected_id);
+        assert_eq!(proposal.voter().block().id(), expected_id);
     }
 }

@@ -39,6 +39,11 @@ impl BlockBody {
 
 // Getter methods
 impl BlockBody {
+    // Check if blockbody is empty
+    pub fn is_empty(&self) -> bool {
+        self.ctrs.is_empty()
+    }
+    
     // Number of Contracts in block
     pub fn len(&self) -> usize {
         self.ctrs.len()

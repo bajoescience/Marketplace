@@ -12,6 +12,8 @@ pub use self::validator::{Validated, Validator};
 pub trait Voter {
     fn owner(&self) -> Lock;
 
+    fn seed(&self) -> ID;
+
     fn get_vrf_opt(&self) -> AgentResult<ID>;
 
     // Get block header referenced
@@ -22,15 +24,15 @@ pub trait Voter {
 mod tests {
     use marketplace_wallet::Owner;
 
-    use crate::sync_final::{Block, Proposer, voter::Voter};
+    use crate::sync_final::{Block, Proposal, voter::Voter};
 
     // The Voter trait should expose the proposer identity and VRF result.
     #[test]
     fn proposer_implements_voter_accessors() {
         let owner = Owner::new_sig();
-        let proposer = Proposer::new(&owner, Block::genesis());
+        let proposal = Proposal::new(&owner, Block::genesis());
 
-        assert_eq!(proposer.owner(), owner.as_lock());
-        assert!(proposer.get_vrf_opt().is_ok());
+        assert_eq!(proposal.voter().owner(), owner.as_lock());
+        assert!(proposal.voter().get_vrf_opt().is_ok());
     }
 }
