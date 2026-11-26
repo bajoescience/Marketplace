@@ -1,21 +1,33 @@
-use std::{fs, path::PathBuf, println, sync::Arc, vec};
+use std::{eprintln, fs, path::PathBuf, println, sync::Arc, vec};
 
 use marketplace_core::Core;
 use marketplace_helpers::{
-    functions,
-    objects::{AgentResult, IdHash, WU, WorkSize},
+    functions, objects::{IdHash, StdResult, WU, WorkSize},
 };
 use marketplace_ledger::{Blockchain, DefaultBalances, State};
-use marketplace_p2p::Message;
+use marketplace_p2p::{Message, channel, network::MarketplaceNetwork};
 use marketplace_primitives::{
     par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr}, sync_final::Block,
 };
 use marketplace_wallet::{Owner};
 
-use tokio::task::JoinSet;
-
 #[tokio::main]
-async fn main() -> AgentResult<()> {
+async fn main() -> StdResult<()> {
+    // Get marketplace channels
+    let (network_handle, mut core_inbound, network_channels) = 
+        channel::channels(512);
+
+    // Create network
+    let network = MarketplaceNetwork::new("9999")?;
+    println!("\nMarketplace node is live\n");
+
+    // Start network task
+    let network_task =tokio::spawn(async move {
+        if let Err(e) = network.run(network_channels).await {
+            eprintln!("Netwwork has stopped: {}", e)
+        }
+    });
+
     // Utxo state
     let state = State::<DefaultBalances>::new();
 
@@ -23,7 +35,7 @@ async fn main() -> AgentResult<()> {
     let owner = Owner::new_sig();
 
     // Test
-    let genesis_block = Block::test_genesis(&owner, WU::GDB());
+    let genesis_block = Block::test_genesis(&owner);
 
     // Blockchain
     let path = test_db("main");
@@ -33,30 +45,22 @@ async fn main() -> AgentResult<()> {
         genesis_block.clone()
     ).unwrap());
 
-    let core = Core::new(Arc::clone(&chain), owner.clone());
+    let core = Core::new(Arc::clone(&chain), owner.clone(), network_handle);
 
-
-    let mut set = JoinSet::new();
-
-    for i in 2..2200000 {
+    while let Some(msg) = core_inbound.recv().await {
         let core_clone = Arc::clone(&core);
 
-        // Add Workptr message
-        let msg = new_job(&owner, &genesis_block);
-
-        set.spawn(async move {
-            (i, core_clone.handle_message(&msg).await)
+        // Handle multiple events in parallel
+        tokio::spawn(async move {
+            if let Err(e) = core_clone.handle_message(msg).await {
+                eprintln!("Message error: {}", e)
+            }
         });
     }
-
-    while let Some(res) = set.join_next().await {
-        if let (i, Err(e)) = res.unwrap() {
-            println!("Attempt {} is {}", i, e);
-        }
-    }
-
     
     println!("{}", chain.len());
+
+    network_task.abort();
 
     Ok(())
 }

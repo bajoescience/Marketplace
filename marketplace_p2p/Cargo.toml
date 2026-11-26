@@ -13,7 +13,7 @@ marketplace_primitives = {path = "../marketplace_primitives", version = "0.1.0"}
 borsh = {version = "1.6.1", features = ["derive"]}
 hex = "0.4.3"
 
-libp2p = { version = "0.58", features = [
+libp2p = { version = "0.57.1", features = [
     "tokio",
     "tcp",
     "noise",
@@ -23,6 +23,7 @@ libp2p = { version = "0.58", features = [
     "kad",
     "ping",
     "macros"
-] }
+]}
+
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"

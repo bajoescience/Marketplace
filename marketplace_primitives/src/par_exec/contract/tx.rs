@@ -2,7 +2,7 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use marketplace_helpers::{objects::{AgentResult, ID, IdHash, WU}, functions};
+use marketplace_helpers::{functions, objects::{AgentResult, GENESIS_AMOUNT, ID, IdHash, WU}};
 use marketplace_wallet::{Key, Lock, Owner};
 
 use crate::{
@@ -41,9 +41,9 @@ impl TxContract {
     }
 
     // Initialize test genesis contract
-    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
+    pub fn test_genesis(owner: &Owner) -> Self {
         Self {
-            bill: Bill::test_genesis(owner, amount),
+            bill: Bill::test_genesis(owner, GENESIS_AMOUNT),
             auth: HashMap::new()
         }
     }

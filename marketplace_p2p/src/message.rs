@@ -16,3 +16,19 @@ pub enum Message {
     Proposal(Proposal),
     Validator(Validated),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Messages must survive Borsh encoding because the network transmits their serialized form.
+    #[test]
+    fn transaction_message_round_trips_through_borsh() {
+        let message = Message::Tx(TxContract::genesis());
+        let encoded = borsh::to_vec(&message).unwrap();
+        let decoded = Message::try_from_slice(&encoded).unwrap();
+
+        assert!(matches!(&decoded, Message::Tx(_)));
+        assert_eq!(borsh::to_vec(&decoded).unwrap(), encoded);
+    }
+}

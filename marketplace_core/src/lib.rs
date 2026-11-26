@@ -44,7 +44,7 @@ use marketplace_helpers::{
     objects::{AgentResult, Epoch, IdHash, EPOCH_DURATION, VOTER_DURATION},
 };
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
-use marketplace_p2p::Message;
+use marketplace_p2p::{Message, channel::NetworkHandle};
 use marketplace_primitives::{
     Verify, par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
         Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::{Voter, validator::ValidatedWR},
@@ -77,6 +77,9 @@ pub struct Core<B: Balances + Send + Sync> {
     // Node authentication
     owner: Owner,
 
+    // Network to broadcast messages
+    network: NetworkHandle,
+
     // Sync final future
     sync_final: Mutex<Option<JoinHandle<()>>>,
 }
@@ -92,7 +95,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     ///
     /// The `owner` is used to authenticate a node, and it is used to vote
     /// as proposer or validator of blocks on the network.
-    pub fn new(chain: Arc<Blockchain<B>>, owner: Owner) -> Arc<Self> {
+    pub fn new(chain: Arc<Blockchain<B>>, owner: Owner, network: NetworkHandle) -> Arc<Self> {
         // Initialize the blockchain as the dead state
 
         // TODO: Update chain with blocks from network first
@@ -112,6 +115,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             jobs,
             mempool,
             owner,
+            network,
             sync_final: Mutex::new(None),
         });
 
@@ -149,7 +153,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     /// so that the caller does not resend the message to it's peers.
     ///
     /// The objects in the `Messages` passed to this function must be verifiable (`Verify` trait)
-    pub async fn handle_message(&self, message: &Message) -> AgentResult<()> {
+    pub async fn handle_message(&self, message: Message) -> AgentResult<()> {
         // Handle message type
         match message {
             Message::Job(jobctr) => self.handle_job(jobctr),
@@ -182,21 +186,21 @@ impl<B: Balances + Send + Sync> Core<B> {
     ///
     ///   If the `Work Pointer` is expired, the `Job Contract` is stored in the mempool, but never executed.
     ///   The node simply waits on the results of the `Job`. God bless.
-    fn handle_job(&self, jobctr: &JobContract) -> AgentResult<()> {
+    fn handle_job(&self, jobctr: JobContract) -> AgentResult<()> {
         // Fetch blockheader from blockchain
-        let blk_hdr = jobctr.blk_hdr();
+        let blk_hdr = *jobctr.blk_hdr();
 
         // referenced by workptr
-        if !self.chain.is_block(blk_hdr).unwrap() {
+        if !self.chain.is_block(&blk_hdr).unwrap() {
             return Err(format!("Error: Block header does not exist"));
         };
 
         // Get list of utxos refernced by the job as inputs
         // if any error occurs, the utxo's should be returned to state
-        let utxos = self.chain.get_workptr_utxos(jobctr)?;
+        let utxos = self.chain.get_workptr_utxos(&jobctr)?;
 
         // Store job contract in jobs to be handled
-        self.jobs.add_contract(jobctr.clone(), utxos);
+        self.jobs.add_contract(jobctr, utxos);
 
         // If workptr is recent, execute it with worker
         if self.chain.is_recent(blk_hdr.id()) {
@@ -214,10 +218,10 @@ impl<B: Balances + Send + Sync> Core<B> {
     /// that returns an `Error` if any problem occurs. (See Mempool)
     ///
     /// If result pointer, revert job.
-    fn handle_result_ptr(&self, result: &ResultPtr, key: &Key) -> AgentResult<()> {
+    fn handle_result_ptr(&self, result: ResultPtr, key: Key) -> AgentResult<()> {
         // Verify result pointer ownership using key
         let result_owner = result.witness();
-        result_owner.unlock(key, &result.id())?;
+        result_owner.unlock(&key, &result.id())?;
 
         // Get jobctr from Jobs cache
         let job_id = result.work_id();
@@ -232,8 +236,8 @@ impl<B: Balances + Send + Sync> Core<B> {
 
             // Add result pointer to job
             // and the auth object
-            job.add_result(result.clone())?;
-            job.add_auth(result_owner, key.clone());
+            job.add_result(result)?;
+            job.add_auth(result_owner, key);
 
             can_consensus = job.can_consensus();
             is_consensus = job.is_consensus();
@@ -259,12 +263,12 @@ impl<B: Balances + Send + Sync> Core<B> {
     }
 
     // Handle bill
-    fn handle_bill(&self, txctr: &TxContract) -> AgentResult<()> {
+    fn handle_bill(&self, txctr: TxContract) -> AgentResult<()> {
         // Get each transaction inputs from the
-        self.chain.get_bill_utxos(txctr)?;
+        self.chain.get_bill_utxos(&txctr)?;
 
         // TODO: Add TxContract to chain
-        self.chain.add_ctrs(vec![Contract::TX(txctr.clone())]);
+        self.chain.add_ctrs(vec![Contract::TX(txctr)]);
 
         Ok(())
     }
@@ -272,7 +276,7 @@ impl<B: Balances + Send + Sync> Core<B> {
     // TODO: Handle received block
     async fn handle_proposal(
         &self,
-        proposal: &Proposal,
+        proposal: Proposal,
     ) -> AgentResult<()> {
         // Verify auth
         proposal.verify()?;
@@ -299,7 +303,7 @@ impl<B: Balances + Send + Sync> Core<B> {
             self.validate_block(proposal.block())?;
 
             // Add proposal to mempool and update subusers
-            mempool.add_proposal(proposal.clone(), subusers).await;
+            mempool.add_proposal(proposal, subusers).await;
 
             Ok(())
         } else {
@@ -310,7 +314,7 @@ impl<B: Balances + Send + Sync> Core<B> {
     // Handle received validator
     async fn handle_validated(
         &self,
-        validated: &Validated,
+        validated: Validated,
     ) -> AgentResult<()> {
         let mempool = &self.mempool;
 
@@ -324,7 +328,7 @@ impl<B: Balances + Send + Sync> Core<B> {
         if subusers > 0 {
             // Add validated to mempool and update subusers
             mempool.add_validator(ValidatedWR {
-                validated: validated.clone(),
+                validated: validated,
                 subusers
             }).await?;
 
@@ -517,7 +521,7 @@ impl<T: Balances + Send + Sync> Core<T> {
         // block.
         if self.get_subusers(proposal.voter()).ok()? > 0 {
             // Add proposal to mempool
-            self.handle_proposal(&proposal).await.unwrap();
+            self.handle_proposal(proposal.clone()).await.unwrap();
 
             // Return proposal
             Some(proposal)
@@ -556,7 +560,7 @@ impl<T: Balances + Send + Sync> Core<T> {
         // block being finalized.
         if subusers > 0 {
             // Add validated to mempool
-            self.handle_validated(&validated).await.unwrap();
+            self.handle_validated(validated.clone()).await.unwrap();
 
             // Send validated to network
             Some(validated)
@@ -609,8 +613,10 @@ impl<T: Balances + Send + Sync> Core<T> {
             self.handle_epoch();
 
             // Prepare a new block
-            if let Some(proposer) = self.propose_block().await {
-                // TODO: Send proposer to network
+            if let Some(proposal) = self.propose_block().await {
+                // proposer to network
+                let message = Message::Proposal(proposal);
+                self.network.broadcast(message).await.expect("Err: Unable to send proposal");
             }
 
             // If mempool proposers is not full,
@@ -628,6 +634,8 @@ impl<T: Balances + Send + Sync> Core<T> {
             let blockinfo = loop {
                 if let Some(validated) = self.finalize_block(mempool.get_proposal()).await {
                     // TODO: Send validator to network
+                    let message = Message::Validator(validated);
+                    self.network.broadcast(message).await.unwrap();
                 }
 
                 // Race consensus success against consensus failure, bounded by a timeout limit
@@ -670,8 +678,8 @@ mod tests {
 
     use marketplace_helpers::objects::{AgentResult, IdHash, WU};
     use marketplace_ledger::{Blockchain, DefaultBalances, State};
-    use marketplace_p2p::Message;
-    use marketplace_primitives::sync_final::voter::validator::ValidatedWR;
+    use marketplace_p2p::{Message, channel};
+use marketplace_primitives::sync_final::voter::validator::ValidatedWR;
 use marketplace_primitives::{
         par_exec::{
             Bill, Contract, ExecuteTime, JobContract, Tx, TxContract, TxIdentifier, TxOpt,
@@ -709,7 +717,11 @@ use marketplace_primitives::{
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime_guard = runtime.enter();
-        let core = Core::new(chain, Owner::new_sig());
+        let (network_handle, _inbound, mut network_channels) = channel::channels(16);
+        tokio::spawn(async move {
+            while network_channels.outbound.recv().await.is_some() {}
+        });
+        let core = Core::new(chain, Owner::new_sig(), network_handle);
 
         (path, runtime, core)
     }
@@ -723,14 +735,18 @@ use marketplace_primitives::{
         Arc<Core<DefaultBalances>>,
     ) {
         let path = test_db(name);
-        let genesis = Block::test_genesis(owner, WU::GDC());
+        let genesis = Block::test_genesis(owner);
         let chain = Arc::new(
             Blockchain::test(&path, State::<DefaultBalances>::new(), genesis).unwrap(),
         );
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime_guard = runtime.enter();
-        let core = Core::new(chain, owner.clone());
+        let (network_handle, _inbound, mut network_channels) = channel::channels(16);
+        tokio::spawn(async move {
+            while network_channels.outbound.recv().await.is_some() {}
+        });
+        let core = Core::new(chain, owner.clone(), network_handle);
 
         (path, runtime, core)
     }
@@ -985,7 +1001,7 @@ use marketplace_primitives::{
         let tx_contract = TxContract::new_with_auth(bill.clone(), auth);
         let message = Message::Tx(tx_contract);
 
-        let result = runtime.block_on(core.handle_message(&message));
+        let result = runtime.block_on(core.handle_message(message));
 
         assert!(result.is_ok());
         assert!(core.chain.cache().contains_key(&bill.id()));
@@ -1022,10 +1038,10 @@ use marketplace_primitives::{
         auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
         let tx_contract = TxContract::new_with_auth(bill, auth);
 
-        core.handle_bill(&tx_contract)?;
+        let contract_id = tx_contract.id();
+        core.handle_bill(tx_contract)?;
 
-        let id = Contract::TX(tx_contract).id();
-        assert!(core.chain.take_ctr(id).is_some());
+        assert!(core.chain.take_ctr(contract_id).is_some());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
 
         fs::remove_file(path).unwrap();
@@ -1053,7 +1069,7 @@ use marketplace_primitives::{
         auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
         let tx_contract = TxContract::new_with_auth(bill, auth);
 
-        assert!(core.handle_bill(&tx_contract).is_err());
+        assert!(core.handle_bill(tx_contract).is_err());
         assert!(core.chain.cache().is_empty());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
 
@@ -1079,10 +1095,11 @@ use marketplace_primitives::{
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&work.id()));
         let job_contract = JobContract::new_with_auth(work, auth);
+        let job_id = job_contract.id();
 
-        assert!(core.handle_job(&job_contract).is_ok());
+        assert!(core.handle_job(job_contract).is_ok());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
-        assert!(core.jobs.get_job(&job_contract.id()).is_ok());
+        assert!(core.jobs.get_job(&job_id).is_ok());
 
         fs::remove_file(path).unwrap();
     }
@@ -1109,9 +1126,10 @@ use marketplace_primitives::{
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&work.id()));
         let job_contract = JobContract::new_with_auth(work, auth);
+        let job_id = job_contract.id();
 
-        assert!(core.handle_job(&job_contract).is_err());
-        assert!(core.jobs.get_job(&job_contract.id()).is_err());
+        assert!(core.handle_job(job_contract).is_err());
+        assert!(core.jobs.get_job(&job_id).is_err());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
 
         fs::remove_file(path).unwrap();
@@ -1138,9 +1156,10 @@ use marketplace_primitives::{
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&work.id()));
         let job_contract = JobContract::new_with_auth(work, auth);
+        let job_id = job_contract.id();
 
-        assert!(core.handle_job(&job_contract).is_err());
-        assert!(core.jobs.get_job(&job_contract.id()).is_err());
+        assert!(core.handle_job(job_contract).is_err());
+        assert!(core.jobs.get_job(&job_id).is_err());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
 
         fs::remove_file(path).unwrap();
@@ -1168,9 +1187,14 @@ use marketplace_primitives::{
         let (path, _runtime, core) = core_with_test_genesis("full_gdc_subusers", &owner);
         let total_gdc = core.chain.total_gdc().unwrap();
 
+        assert_eq!(
+            total_gdc,
+            WU::GDC(),
+            "test genesis funds the owner but reports no GDC in its header"
+        );
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), total_gdc);
 
-        let genesis = Block::test_genesis(&owner, WU::GDC());
+        let genesis = Block::test_genesis(&owner);
         let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
         let mut max_subusers = 0;
         for address in 0u8..8 {
@@ -1211,7 +1235,7 @@ use marketplace_primitives::{
         let block = Block::new(Block::genesis().header(), BlockBody::empty());
         let proposal = Proposal::new(&owner, block);
 
-        assert_eq!(runtime.block_on(core.handle_proposal(&proposal)), Ok(()));
+        assert_eq!(runtime.block_on(core.handle_proposal(proposal)), Ok(()));
         assert_eq!(
             core.mempool
                 .get_proposal()
@@ -1228,7 +1252,7 @@ use marketplace_primitives::{
         let owner = (0..2048)
             .find_map(|_| {
                 let owner = Owner::new_sig();
-                let genesis = Block::test_genesis(&owner, WU::GDC());
+                let genesis = Block::test_genesis(&owner);
                 let mut previous_header = *genesis.header();
 
                 for _ in 0..6 {
@@ -1359,7 +1383,7 @@ use marketplace_primitives::{
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 sender
-                    .send(core.handle_bill(&tx_contract).is_ok())
+                    .send(core.handle_bill(tx_contract.as_ref().clone()).is_ok())
                     .unwrap();
             }));
         }
@@ -1412,7 +1436,7 @@ use marketplace_primitives::{
         invalid_auth.insert(owner.as_lock().id(), owner.sign(&invalid_bill.id()));
         let invalid_contract = TxContract::new_with_auth(invalid_bill, invalid_auth);
 
-        assert!(core.handle_bill(&invalid_contract).is_err());
+        assert!(core.handle_bill(invalid_contract).is_err());
         assert!(core.chain.cache().is_empty());
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), amount);
 
@@ -1420,11 +1444,12 @@ use marketplace_primitives::{
         let mut valid_auth = HashMap::new();
         valid_auth.insert(owner.as_lock().id(), owner.sign(&valid_bill.id()));
         let valid_contract = TxContract::new_with_auth(valid_bill, valid_auth);
+        let valid_contract_id = valid_contract.id();
 
-        core.handle_bill(&valid_contract)
+        core.handle_bill(valid_contract)
             .expect("rolled-back UTXO should be spendable");
         assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
-        assert!(core.chain.cache().contains_key(&valid_contract.id()));
+        assert!(core.chain.cache().contains_key(&valid_contract_id));
 
         fs::remove_file(path).unwrap();
     }

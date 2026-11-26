@@ -45,14 +45,14 @@ impl Block {
         let body = BlockBody::genesis();
         
         Block {
-            header: BlockHeader::from_genesis(&body),
+            header: BlockHeader::from_genesis(&body, ),
             body,
         }
     }
 
     // Test genesis block
-    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
-        let body = BlockBody::test_genesis(owner, amount);
+    pub fn test_genesis(owner: &Owner) -> Self {
+        let body = BlockBody::test_genesis(owner);
 
         Block { 
             header: BlockHeader::from_genesis(&body), 

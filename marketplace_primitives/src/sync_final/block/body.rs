@@ -25,9 +25,9 @@ impl BlockBody {
     }
 
     // Test genesis block
-    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
+    pub fn test_genesis(owner: &Owner) -> Self {
         Self {
-            ctrs: vec![Contract::test_genesis(owner, amount)]
+            ctrs: vec![Contract::test_genesis(owner)]
         }
     }
 

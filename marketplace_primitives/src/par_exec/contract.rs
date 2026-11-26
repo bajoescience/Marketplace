@@ -26,8 +26,8 @@ impl Contract {
         Self::TX(TxContract::genesis())
     }
 
-    pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
-        Self::TX(TxContract::test_genesis(owner, amount))
+    pub fn test_genesis(owner: &Owner) -> Self {
+        Self::TX(TxContract::test_genesis(owner))
     }
 
     // Calculate total new coins in a tx

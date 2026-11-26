@@ -178,6 +178,10 @@ impl Sum for WU {
     }
 }
 
+/// Genesis price
+/// Change for tests 
+pub const GENESIS_AMOUNT: WU = WU(3 * 10u128.pow(12));
+
 // Job minimum work size
 pub const MIN_WORK_SIZE: WU = WU(10000);
 
@@ -240,7 +244,7 @@ pub struct Stall {
 // Clear error message
 pub type AgentResult<T> = Result<T, String>;
 
-pub type StdResult<T> = Result<T, Box<dyn Error + 'static>>;
+pub type StdResult<T> = Result<T, Box<dyn Error + 'static + Send + Sync>>;
 
 /// VRF threshold
 pub type VRF_T = ID;

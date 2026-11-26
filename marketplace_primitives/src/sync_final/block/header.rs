@@ -1,7 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::{
-    functions,
-    objects::{ID, IdHash, VRF_T, WU},
+    functions, objects::{GENESIS_AMOUNT, ID, IdHash, VRF_T, WU},
 };
 
 use crate::sync_final::block::BlockBody;
@@ -33,7 +32,7 @@ impl BlockHeader {
             prev: [0u8; 32],
 
             // Amount of new gdc
-            total_gdc: genesis_body.total(),
+            total_gdc: GENESIS_AMOUNT,
 
             // Max 255 bit number which means a
             // whiteroom selection probability of 1
