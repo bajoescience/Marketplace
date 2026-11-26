@@ -1,3 +1,4 @@
+use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_primitives::{par_exec::{JobContract, ResultPtr, TxContract}, sync_final::{Proposal, Validated}};
 use marketplace_wallet::{Key};
 
@@ -7,7 +8,7 @@ use marketplace_wallet::{Key};
 // Result: To add job results to an existing job in network,
 // Block: To add a new Block to a job in the network,
 // Confirm: To confirm the chosen block.
-#[derive(Debug)]
+#[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub enum Message {
     Job(JobContract),
     Result(ResultPtr, Key),
