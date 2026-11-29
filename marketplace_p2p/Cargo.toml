@@ -22,7 +22,9 @@ libp2p = { version = "0.57.1", features = [
     "identify",
     "kad",
     "ping",
-    "macros"
+    "macros",
+    "request-response",
+    "ed25519"
 ]}
 
 tokio = { version = "1", features = ["full"] }

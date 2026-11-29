@@ -1,13 +1,16 @@
-use std::{error::Error, format};
+use std::{collections::HashMap, format};
 use futures::StreamExt;
 
-use libp2p::{PeerId, Swarm, SwarmBuilder, gossipsub::{self, Event, ValidationMode}, identify, kad, noise, ping, swarm::SwarmEvent, yamux};
+use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, gossipsub::{self, Event, ValidationMode}, identify, identity::Keypair, kad, noise, ping, request_response::{self, ResponseChannel}, swarm::SwarmEvent, yamux};
 use marketplace_helpers::objects::{ID, IdHash, StdResult};
 
-use crate::{Message, behaviour::{MarketplaceBehaviour, MarketplaceBehaviourEvent}, channel::{NetworkChannels, NetworkCommand}};
+use crate::{NetworkMessage, behaviour::{MarketplaceBehaviour, MarketplaceBehaviourEvent}, channel::NetworkChannels, codec::BorshCodec, message::{NetworkCommand, NetworkResponse, ProtocolMessage}};
 
-pub fn build_swarm(host: &str) -> StdResult<Swarm<MarketplaceBehaviour>> {
-    let mut swarm = SwarmBuilder::with_new_identity()
+
+fn build_swarm(host: &str, keypair: Option<Keypair>) -> StdResult<Swarm<MarketplaceBehaviour>> {
+    let keys = keypair.unwrap_or_else(Keypair::generate_ed25519);
+
+    let mut swarm = SwarmBuilder::with_existing_identity(keys)
         .with_tokio()
         .with_tcp(
             Default::default(), 
@@ -40,12 +43,22 @@ pub fn build_swarm(host: &str) -> StdResult<Swarm<MarketplaceBehaviour>> {
 
             let ping = ping::Behaviour::default();
 
-            Ok::<_, Box<dyn Error + Send + Sync>>(
+            let req_res = request_response::Behaviour::with_codec(
+                BorshCodec::default(), 
+                [(
+                    StreamProtocol::new("/marketplace/req-res"),
+                    request_response::ProtocolSupport::Full
+                )], 
+                request_response::Config::default()
+            );
+
+            Ok(
                 MarketplaceBehaviour {
                     gossipsub,
                     identify,
                     kad,
                     ping,
+                    req_res
                 }
             )
         })?
@@ -61,21 +74,112 @@ pub fn build_swarm(host: &str) -> StdResult<Swarm<MarketplaceBehaviour>> {
 }
 
 pub struct MarketplaceNetwork {
-    swarm: libp2p::Swarm<MarketplaceBehaviour>
+    swarm: libp2p::Swarm<MarketplaceBehaviour>,
+
+    // Store response channel until 
+    // response is handled by Core
+    pending_responses: HashMap<String, ResponseChannel<NetworkResponse>>
 }
 
 impl MarketplaceNetwork {
-    pub fn new(host: &str) -> StdResult<Self> {
-        let mut swarm = build_swarm(host)?;
+    pub fn new(host: &str, keypair: Option<Keypair>) -> StdResult<Self> {
+        let mut swarm = build_swarm(host, keypair)?;
 
+        // Susbcribe to global topic to listen to messages
         swarm
             .behaviour_mut()
             .gossipsub
             .subscribe(&global_topic())?;
 
         Ok(Self {
-            swarm
+            swarm,
+            pending_responses: HashMap::new(),
         })
+    }
+
+    // Connect to a peer
+    pub fn connect_peer(&mut self, address: &str) -> StdResult<()> {
+        let address: Multiaddr = address.parse()?;
+
+        self.swarm.dial(address)?;
+
+        Ok(())
+    }
+
+    async fn swarm_event_reqres(
+        &mut self,
+        e: <request_response::Behaviour<BorshCodec> as ::libp2p::swarm::derive_prelude::NetworkBehaviour>::ToSwarm,
+        network_channels: &NetworkChannels
+    ) -> StdResult<()> {
+        match e {
+            request_response::Event::Message { 
+                peer, 
+                message, .. 
+            } => {
+                match message {
+                    request_response::Message::Request { 
+                        request, 
+                        channel,
+                        request_id
+                    } => {
+                        let req_id = request_id.to_string();
+
+                        // Store response channel
+                        self.pending_responses
+                            .insert(req_id.clone(), channel);
+
+                        // Process request and send response
+                        network_channels
+                            .inbound
+                            .send(
+                                NetworkMessage::Request { 
+                                    peer: peer.to_bytes(), 
+                                    req: request, 
+                                    req_id
+                                }
+                            ).await?;
+                    },
+
+                    request_response::Message::Response { 
+                        request_id, 
+                        response 
+                    } => {
+                        // Forward response to Core.
+                        network_channels
+                            .inbound
+                            .send(NetworkMessage::Response(response))
+                            .await?;
+
+                        println!(
+                            "Received response {request_id:?} from {peer}"
+                        );
+                    }
+                }
+            },
+
+            request_response::Event::OutboundFailure { 
+                peer, 
+                request_id, 
+                error, 
+                .. 
+            } => {
+                eprintln!(
+                    "Request {request_id:?} to {peer} failed: {error}"
+                );
+            }
+
+            request_response::Event::InboundFailure {
+                peer,
+                error,
+                ..
+            } => {
+                eprintln!("Inbound request from {peer} failed: {error}");
+            }
+
+            _ => {},
+        }
+
+        Ok(())
     }
 
     pub async fn run(mut self, mut channels: NetworkChannels) -> StdResult<()> {
@@ -89,10 +193,15 @@ impl MarketplaceNetwork {
                                 ..
                             })
                         ) => {
-                            let received: Message =
+                            let received: ProtocolMessage =
                                 borsh::from_slice(&message.data)?;
 
-                            channels.inbound.send(received).await?;
+                            channels.inbound.send(NetworkMessage::Message(received)).await?;
+                        }
+
+                        // Handle req and res events
+                        SwarmEvent::Behaviour(MarketplaceBehaviourEvent::ReqRes(event)) => {
+                            self.swarm_event_reqres(event, &channels).await?
                         }
 
                         SwarmEvent::NewListenAddr { address, .. } => {
@@ -128,6 +237,7 @@ impl MarketplaceNetwork {
         Ok(())
     }
 
+    /// Handle commands coming from the Core
     pub fn handle_command(&mut self, command: NetworkCommand) -> StdResult<()> {
         match command {
             NetworkCommand::Broadcast(message) => {
@@ -146,7 +256,7 @@ impl MarketplaceNetwork {
                     };
 
                 // If message is a result, publish it to job topic
-                if let Message::Result(result, _) = &message {
+                if let ProtocolMessage::Result(result, _) = &message {
                     match self.swarm
                         .behaviour_mut()
                         .gossipsub
@@ -171,6 +281,31 @@ impl MarketplaceNetwork {
                     .behaviour_mut()
                     .gossipsub
                     .unsubscribe(&job_topic(&job_id));
+            },
+            NetworkCommand::Request { request, peer } => {
+                let peer_id = PeerId::from_bytes(&peer)?;
+
+                self.swarm
+                    .behaviour_mut()
+                    .req_res
+                    .send_request(
+                        &peer_id,
+                        request
+                    );
+            },
+            NetworkCommand::Response { req_id, res } => {
+                // If channel exists, send response
+                if let Some(channel) = self.pending_responses.remove(&req_id) {
+                    self.swarm
+                        .behaviour_mut()
+                        .req_res
+                        .send_response(
+                            channel, 
+                            res
+                        ).expect("Error: Response channel has closed");
+                } else {
+                    eprintln!("No pending response channel for request");
+                }
             }
         }
 
@@ -197,7 +332,7 @@ mod tests {
     // A node must subscribe to the global topic to receive ordinary marketplace messages.
     #[tokio::test]
     async fn swarm_subscribes_to_global_messages() -> StdResult<()> {
-        let network = MarketplaceNetwork::new("0")?;
+        let network = MarketplaceNetwork::new("0", None)?;
         let global_hash = global_topic().hash();
 
         assert!(

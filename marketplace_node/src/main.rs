@@ -1,11 +1,11 @@
-use std::{eprintln, fs, path::PathBuf, println, sync::Arc, vec};
+use std::{env, eprintln, fs, path::PathBuf, println, sync::Arc, vec};
 
 use marketplace_core::Core;
 use marketplace_helpers::{
     functions, objects::{IdHash, StdResult, WU, WorkSize},
 };
 use marketplace_ledger::{Blockchain, DefaultBalances, State};
-use marketplace_p2p::{Message, channel, network::MarketplaceNetwork};
+use marketplace_p2p::{ProtocolMessage, NetworkMessage, channel, network::MarketplaceNetwork};
 use marketplace_primitives::{
     par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr}, sync_final::Block,
 };
@@ -13,12 +13,24 @@ use marketplace_wallet::{Owner};
 
 #[tokio::main]
 async fn main() -> StdResult<()> {
+    let mut args = env::args();
+
+    // Program name
+    args.next();
+
+    // Host
+    let host: String = args.next().expect("Error: Provide a host");
+
     // Get marketplace channels
     let (network_handle, mut core_inbound, network_channels) = 
         channel::channels(512);
 
     // Create network
-    let network = MarketplaceNetwork::new("9999")?;
+    let mut network = MarketplaceNetwork::new(&host, None)?;
+
+    if &host != "9999" {
+        network.connect_peer("/ip4/127.0.0.1/tcp/9999")?
+    }
     println!("\nMarketplace node is live\n");
 
     // Start network task
@@ -52,8 +64,22 @@ async fn main() -> StdResult<()> {
 
         // Handle multiple events in parallel
         tokio::spawn(async move {
-            if let Err(e) = core_clone.handle_message(msg).await {
-                eprintln!("Message error: {}", e)
+            match msg {
+                NetworkMessage::Message(protocol_msg) => {
+                    if let Err(e) = core_clone.handle_message(protocol_msg).await {
+                        eprintln!("Message error: {}", e)
+                    }
+                },
+                NetworkMessage::Request { 
+                    peer, 
+                    req, 
+                    req_id 
+                } => {
+                    // TODO: Handle request
+                },
+                NetworkMessage::Response(res) => {
+                    // TODO: Handle response
+                }
             }
         });
     }
@@ -75,7 +101,7 @@ fn test_db(name: &str) -> PathBuf {
     path
 }
 
-fn new_job(owner: &Owner, block: &Block) -> Message {
+fn new_job(owner: &Owner, block: &Block) -> ProtocolMessage {
     let work_addr = functions::dum_bytes();
     let money_size = WorkSize::build(WU::GDB()).unwrap();
 
@@ -100,5 +126,5 @@ fn new_job(owner: &Owner, block: &Block) -> Message {
     let mut jobctr = JobContract::new(workptr);
     jobctr.add_auth(owner.as_lock(), key);
 
-    Message::Job(jobctr)
+    ProtocolMessage::Job(jobctr)
 }

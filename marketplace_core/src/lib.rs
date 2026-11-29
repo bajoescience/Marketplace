@@ -44,7 +44,7 @@ use marketplace_helpers::{
     objects::{AgentResult, Epoch, IdHash, EPOCH_DURATION, VOTER_DURATION},
 };
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
-use marketplace_p2p::{Message, channel::NetworkHandle};
+use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, NetworkCommand};
 use marketplace_primitives::{
     Verify, par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
         Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::{Voter, validator::ValidatedWR},
@@ -153,14 +153,14 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     /// so that the caller does not resend the message to it's peers.
     ///
     /// The objects in the `Messages` passed to this function must be verifiable (`Verify` trait)
-    pub async fn handle_message(&self, message: Message) -> AgentResult<()> {
+    pub async fn handle_message(&self, message: ProtocolMessage) -> AgentResult<()> {
         // Handle message type
         match message {
-            Message::Job(jobctr) => self.handle_job(jobctr),
-            Message::Result(result, key) => self.handle_result_ptr(result, key),
-            Message::Tx(txctr) => self.handle_bill(txctr),
-            Message::Proposal(proposal) => self.handle_proposal(proposal).await,
-            Message::Validator(validated) => self.handle_validated(validated).await,
+            ProtocolMessage::Job(jobctr) => self.handle_job(jobctr),
+            ProtocolMessage::Result(result, key) => self.handle_result_ptr(result, key),
+            ProtocolMessage::Tx(txctr) => self.handle_bill(txctr),
+            ProtocolMessage::Proposal(proposal) => self.handle_proposal(proposal).await,
+            ProtocolMessage::Validator(validated) => self.handle_validated(validated).await,
         }
     }
 }
@@ -615,7 +615,10 @@ impl<T: Balances + Send + Sync> Core<T> {
             // Prepare a new block
             if let Some(proposal) = self.propose_block().await {
                 // proposer to network
-                let message = Message::Proposal(proposal);
+                let message = NetworkCommand::Broadcast(
+                    ProtocolMessage::Proposal(proposal)
+                );
+
                 self.network.broadcast(message).await.expect("Err: Unable to send proposal");
             }
 
@@ -633,8 +636,11 @@ impl<T: Balances + Send + Sync> Core<T> {
             // the highest new gdc.
             let blockinfo = loop {
                 if let Some(validated) = self.finalize_block(mempool.get_proposal()).await {
-                    // TODO: Send validator to network
-                    let message = Message::Validator(validated);
+                    // Send validator to network
+                    let message = NetworkCommand::Broadcast(
+                        ProtocolMessage::Validator(validated)
+                    );
+
                     self.network.broadcast(message).await.unwrap();
                 }
 
@@ -678,7 +684,7 @@ mod tests {
 
     use marketplace_helpers::objects::{AgentResult, IdHash, WU};
     use marketplace_ledger::{Blockchain, DefaultBalances, State};
-    use marketplace_p2p::{Message, channel};
+    use marketplace_p2p::{ProtocolMessage, channel};
 use marketplace_primitives::sync_final::voter::validator::ValidatedWR;
 use marketplace_primitives::{
         par_exec::{
@@ -999,7 +1005,7 @@ use marketplace_primitives::{
         let mut auth = HashMap::new();
         auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
         let tx_contract = TxContract::new_with_auth(bill.clone(), auth);
-        let message = Message::Tx(tx_contract);
+        let message = ProtocolMessage::Tx(tx_contract);
 
         let result = runtime.block_on(core.handle_message(message));
 

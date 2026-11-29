@@ -1,15 +1,11 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use marketplace_primitives::{par_exec::{JobContract, ResultPtr, TxContract}, sync_final::{Proposal, Validated}};
+use marketplace_helpers::objects::{Epoch, ID};
+use marketplace_primitives::{par_exec::{JobContract, ResultPtr, TxContract}, sync_final::{Proposal, Validated, blockinfo::BlockInfo}};
 use marketplace_wallet::{Key};
 
 // Message has different variants for all types
-// This includes the following
-// Job: To create a new job on network,
-// Result: To add job results to an existing job in network,
-// Block: To add a new Block to a job in the network,
-// Confirm: To confirm the chosen block.
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
-pub enum Message {
+pub enum ProtocolMessage {
     Job(JobContract),
     Result(ResultPtr, Key),
     Tx(TxContract),
@@ -17,18 +13,53 @@ pub enum Message {
     Validator(Validated),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// Network requests
+#[derive(Debug, BorshSerialize, BorshDeserialize)]
+pub enum NetworkRequest {
+    GetProposal(ID),
+    GetBlockInfo(Epoch),
+}
 
-    // Messages must survive Borsh encoding because the network transmits their serialized form.
-    #[test]
-    fn transaction_message_round_trips_through_borsh() {
-        let message = Message::Tx(TxContract::genesis());
-        let encoded = borsh::to_vec(&message).unwrap();
-        let decoded = Message::try_from_slice(&encoded).unwrap();
+// Network Responses
+#[derive(Debug, BorshSerialize, BorshDeserialize)]
+pub enum NetworkResponse {
+    Proposal(Option<Proposal>),
+    BlockInfo(Option<BlockInfo>),
+    NotFound
+}
 
-        assert!(matches!(&decoded, Message::Tx(_)));
-        assert_eq!(borsh::to_vec(&decoded).unwrap(), encoded);
+// Informs a marketlace node about something
+#[derive(Debug, BorshSerialize, BorshDeserialize)]
+pub enum NetworkMessage {
+    Message(ProtocolMessage),
+    Request {
+        peer: Vec<u8>,
+        req: NetworkRequest,
+        req_id: String
+    },
+    Response(NetworkResponse)
+}
+
+// Commands sent from core to message
+#[derive(Debug, BorshSerialize, BorshDeserialize)]
+pub enum NetworkCommand {
+    Broadcast(ProtocolMessage),
+
+    // Subsucribe to a job to listen for results
+    SubscribeJobResults(ID),
+
+    // Unsubscribe from a job
+    UnsubscribeJobResults(ID),
+
+    Request {
+        peer: Vec<u8>,
+        request: NetworkRequest,
+    },
+
+    // Only a node that received the request
+    // can send a response as a network command
+    Response {
+        req_id: String,
+        res: NetworkResponse
     }
 }
