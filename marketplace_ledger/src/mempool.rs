@@ -12,8 +12,7 @@ use marketplace_primitives::{
 };
 
 use marketplace_helpers::{
-    functions,
-    objects::{AgentResult, IdHash},
+    functions, objects::{AgentResult, ID, IdHash},
 };
 use marketplace_wallet::voting::EXPECTED_VOTERS;
 
@@ -209,6 +208,18 @@ impl Mempool {
     /// Get winning proposal to validate to network
     pub fn get_proposal(&self) -> Option<Proposal> {
         self.sync_lists().proposed.get_proposal().cloned()
+    }
+
+    /// Get a proposal if it exists in mempool
+    pub fn get_proposal_by_block_id(&self, id: ID) -> Option<Proposal> {
+        let proposal = self.get_proposal()?;
+
+        if proposal.block().id() != id {
+            None
+        } else {
+            Some(proposal)
+        }
+
     }
 
     /// Compare blocks to find which one is to be proposed

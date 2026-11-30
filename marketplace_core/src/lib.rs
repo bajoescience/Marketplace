@@ -44,7 +44,7 @@ use marketplace_helpers::{
     objects::{AgentResult, Epoch, IdHash, EPOCH_DURATION, VOTER_DURATION},
 };
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
-use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, NetworkCommand};
+use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, message::{NetworkRequest, NetworkResponse}};
 use marketplace_primitives::{
     Verify, par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
         Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::{Voter, validator::ValidatedWR},
@@ -162,6 +162,30 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             ProtocolMessage::Proposal(proposal) => self.handle_proposal(proposal).await,
             ProtocolMessage::Validator(validated) => self.handle_validated(validated).await,
         }
+    }
+
+    /// Handle requests from anywhere
+    pub async fn handle_request(&self, req: NetworkRequest, req_id: String) -> AgentResult<()> {
+        let res = match req {
+            NetworkRequest::GetBlockInfo(index) => {
+                if index == 0 {
+                    NetworkResponse::NotFound
+                } else {
+                    NetworkResponse::BlockInfo(
+                        self.chain.get_blockinfo_by_index(index).unwrap()
+                    )
+                }
+            },
+            NetworkRequest::GetProposal(id) => {
+                NetworkResponse::Proposal(
+                    self.mempool.get_proposal_by_block_id(id)
+                )
+            },
+        };
+
+        self.network.respond(res, req_id).await.map_err(|err| err.to_string())?;
+
+        Ok(())
     }
 }
 
@@ -614,12 +638,13 @@ impl<T: Balances + Send + Sync> Core<T> {
 
             // Prepare a new block
             if let Some(proposal) = self.propose_block().await {
-                // proposer to network
-                let message = NetworkCommand::Broadcast(
-                    ProtocolMessage::Proposal(proposal)
-                );
-
-                self.network.broadcast(message).await.expect("Err: Unable to send proposal");
+                // Propose to network
+                self.network
+                    .broadcast(
+                        ProtocolMessage::Proposal(proposal)
+                    )
+                    .await
+                    .expect("Err: Unable to send proposal");
             }
 
             // If mempool proposers is not full,
@@ -637,11 +662,12 @@ impl<T: Balances + Send + Sync> Core<T> {
             let blockinfo = loop {
                 if let Some(validated) = self.finalize_block(mempool.get_proposal()).await {
                     // Send validator to network
-                    let message = NetworkCommand::Broadcast(
-                        ProtocolMessage::Validator(validated)
-                    );
-
-                    self.network.broadcast(message).await.unwrap();
+                    self.network
+                        .broadcast(
+                            ProtocolMessage::Validator(validated)
+                        )
+                        .await
+                        .expect("Err: Unable to send Validated");
                 }
 
                 // Race consensus success against consensus failure, bounded by a timeout limit
@@ -684,7 +710,10 @@ mod tests {
 
     use marketplace_helpers::objects::{AgentResult, IdHash, WU};
     use marketplace_ledger::{Blockchain, DefaultBalances, State};
-    use marketplace_p2p::{ProtocolMessage, channel};
+    use marketplace_p2p::{
+        ProtocolMessage, channel,
+        message::{NetworkCommand, NetworkRequest, NetworkResponse},
+    };
 use marketplace_primitives::sync_final::voter::validator::ValidatedWR;
 use marketplace_primitives::{
         par_exec::{
@@ -732,6 +761,25 @@ use marketplace_primitives::{
         (path, runtime, core)
     }
 
+    fn core_with_commands(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        tokio::runtime::Runtime,
+        Arc<Core<DefaultBalances>>,
+        tokio::sync::mpsc::Receiver<NetworkCommand>,
+    ) {
+        let path = test_db(name);
+        let chain = Arc::new(Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap());
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime_guard = runtime.enter();
+        let (network_handle, _inbound, network_channels) = channel::channels(16);
+        let core = Core::new(chain, Owner::new_sig(), network_handle);
+
+        (path, runtime, core, network_channels.outbound)
+    }
+
     fn core_with_test_genesis(
         name: &str,
         owner: &Owner,
@@ -755,6 +803,74 @@ use marketplace_primitives::{
         let core = Core::new(chain, owner.clone(), network_handle);
 
         (path, runtime, core)
+    }
+
+    // A block-info query should return a finalized block stored after genesis.
+    #[test]
+    fn handle_request_returns_stored_blockinfo() {
+        let (path, runtime, core, mut commands) = core_with_commands("request_genesis_info");
+        let next_block = Block::empty(&core.chain.latest_header().unwrap());
+        let info = consensused_blockinfo(&core, *next_block.header(), 1, None);
+        core.chain.publish_blockinfo(info).unwrap();
+        runtime
+            .block_on(core.handle_request(NetworkRequest::GetBlockInfo(1), "stored".into()))
+            .unwrap();
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(NetworkCommand::Response {
+                req_id,
+                res: NetworkResponse::BlockInfo(Some(_)),
+            }) if req_id == "stored"
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    // A missing block-info index should return an empty result rather than panic.
+    #[test]
+    fn handle_request_returns_none_for_unknown_blockinfo() {
+        let (path, runtime, core, mut commands) = core_with_commands("request_missing_info");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(core.handle_request(
+                NetworkRequest::GetBlockInfo(99),
+                "missing".into(),
+            ))
+        }));
+        let response = commands.try_recv().ok();
+        fs::remove_file(path).unwrap();
+
+        assert!(
+            result.is_ok(),
+            "requesting a missing block-info index should not panic"
+        );
+        assert!(matches!(
+            response,
+            Some(NetworkCommand::Response {
+                req_id,
+                res: NetworkResponse::BlockInfo(None),
+            }) if req_id == "missing"
+        ));
+    }
+
+    // An unknown proposal ID should be answered with an empty proposal result.
+    #[test]
+    fn handle_request_returns_none_for_unknown_proposal() {
+        let (path, runtime, core, mut commands) = core_with_commands("request_missing_proposal");
+        runtime
+            .block_on(core.handle_request(
+                NetworkRequest::GetProposal([99; 32]),
+                "proposal".into(),
+            ))
+            .unwrap();
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(NetworkCommand::Response {
+                req_id,
+                res: NetworkResponse::Proposal(None),
+            }) if req_id == "proposal"
+        ));
+        fs::remove_file(path).unwrap();
     }
 
     fn work_job(owner: &Owner, address: u8) -> JobContract {

@@ -2,6 +2,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::objects::{Epoch, ID};
 use marketplace_primitives::{par_exec::{JobContract, ResultPtr, TxContract}, sync_final::{Proposal, Validated, blockinfo::BlockInfo}};
 use marketplace_wallet::{Key};
+use tokio::sync::oneshot;
 
 // Message has different variants for all types
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
@@ -16,6 +17,7 @@ pub enum ProtocolMessage {
 // Network requests
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub enum NetworkRequest {
+    // Get proposal using block id
     GetProposal(ID),
     GetBlockInfo(Epoch),
 }
@@ -25,7 +27,8 @@ pub enum NetworkRequest {
 pub enum NetworkResponse {
     Proposal(Option<Proposal>),
     BlockInfo(Option<BlockInfo>),
-    NotFound
+    NotFound,
+    ERROR
 }
 
 // Informs a marketlace node about something
@@ -37,11 +40,10 @@ pub enum NetworkMessage {
         req: NetworkRequest,
         req_id: String
     },
-    Response(NetworkResponse)
 }
 
 // Commands sent from core to message
-#[derive(Debug, BorshSerialize, BorshDeserialize)]
+#[derive(Debug)]
 pub enum NetworkCommand {
     Broadcast(ProtocolMessage),
 
@@ -54,6 +56,9 @@ pub enum NetworkCommand {
     Request {
         peer: Vec<u8>,
         request: NetworkRequest,
+
+        // Reply through this channel
+        reply: oneshot::Sender<NetworkResponse>,
     },
 
     // Only a node that received the request

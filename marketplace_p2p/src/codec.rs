@@ -140,3 +140,48 @@ impl request_response::Codec for BorshCodec {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{NetworkRequest, NetworkResponse};
+    use futures::io::Cursor;
+
+    // Request and response frames must preserve their Borsh payload through the length prefix.
+    #[tokio::test]
+    async fn request_and_response_frames_round_trip() {
+        let request = NetworkRequest::GetBlockInfo(7);
+        let mut encoded_request = Cursor::new(Vec::new());
+        BorshCodec::write(&mut encoded_request, request).await.unwrap();
+
+        let mut request_frame = Cursor::new(encoded_request.into_inner());
+        let decoded_request: NetworkRequest = BorshCodec::read(&mut request_frame).await.unwrap();
+        assert!(matches!(decoded_request, NetworkRequest::GetBlockInfo(7)));
+
+        let response = NetworkResponse::NotFound;
+        let mut encoded_response = Cursor::new(Vec::new());
+        BorshCodec::write(&mut encoded_response, response).await.unwrap();
+
+        let mut response_frame = Cursor::new(encoded_response.into_inner());
+        let decoded_response: NetworkResponse =
+            BorshCodec::read(&mut response_frame).await.unwrap();
+        assert!(matches!(decoded_response, NetworkResponse::NotFound));
+    }
+
+    // Malformed payloads and oversized frames must be rejected before unsafe allocation.
+    #[tokio::test]
+    async fn rejects_invalid_and_oversized_frames() {
+        let mut invalid_payload = Cursor::new([0, 0, 0, 1, 255]);
+        let error = BorshCodec::read::<_, NetworkResponse>(&mut invalid_payload)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+
+        let oversized_len = MAX_FRAME_SIZE + 1;
+        let mut oversized_frame = Cursor::new(oversized_len.to_be_bytes());
+        let error = BorshCodec::read::<_, NetworkResponse>(&mut oversized_frame)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+}

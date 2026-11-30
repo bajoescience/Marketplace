@@ -5,7 +5,7 @@ use marketplace_helpers::{
     functions, objects::{IdHash, StdResult, WU, WorkSize},
 };
 use marketplace_ledger::{Blockchain, DefaultBalances, State};
-use marketplace_p2p::{ProtocolMessage, NetworkMessage, channel, network::MarketplaceNetwork};
+use marketplace_p2p::{NetworkMessage, ProtocolMessage, channel, network::MarketplaceNetwork};
 use marketplace_primitives::{
     par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr}, sync_final::Block,
 };
@@ -71,15 +71,15 @@ async fn main() -> StdResult<()> {
                     }
                 },
                 NetworkMessage::Request { 
-                    peer, 
                     req, 
-                    req_id 
+                    req_id,
+                    ..
                 } => {
                     // TODO: Handle request
+                    if let Err(e) = core_clone.handle_request(req, req_id).await {
+                        eprintln!("{}", e)
+                    };
                 },
-                NetworkMessage::Response(res) => {
-                    // TODO: Handle response
-                }
             }
         });
     }
