@@ -10,6 +10,7 @@ use marketplace_primitives::{
     par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr}, sync_final::Block,
 };
 use marketplace_wallet::{Owner};
+use tokio::sync::RwLock;
 
 #[tokio::main]
 async fn main() -> StdResult<()> {
@@ -51,11 +52,11 @@ async fn main() -> StdResult<()> {
 
     // Blockchain
     let path = test_db("main");
-    let chain = Arc::new(Blockchain::test(
+    let chain = Arc::new(RwLock::new(Blockchain::test(
         &path, 
         state,
         genesis_block.clone()
-    ).unwrap());
+    ).unwrap()));
 
     let core = Core::new(Arc::clone(&chain), owner.clone(), network_handle);
 
@@ -65,8 +66,8 @@ async fn main() -> StdResult<()> {
         // Handle multiple events in parallel
         tokio::spawn(async move {
             match msg {
-                NetworkMessage::Message(protocol_msg) => {
-                    if let Err(e) = core_clone.handle_message(protocol_msg).await {
+                NetworkMessage::Message { message, peer_id } => {
+                    if let Err(e) = core_clone.handle_message(message, peer_id).await {
                         eprintln!("Message error: {}", e)
                     }
                 },
@@ -83,8 +84,6 @@ async fn main() -> StdResult<()> {
             }
         });
     }
-    
-    println!("{}", chain.len());
 
     network_task.abort();
 
