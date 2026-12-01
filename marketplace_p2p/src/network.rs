@@ -203,13 +203,21 @@ impl MarketplaceNetwork {
                         SwarmEvent::Behaviour(MarketplaceBehaviourEvent::Gossipsub(
                             Event::Message {
                                 message,
+                                propagation_source,
                                 ..
                             })
                         ) => {
                             let received: ProtocolMessage =
                                 borsh::from_slice(&message.data)?;
 
-                            channels.inbound.send(NetworkMessage::Message(received)).await?;
+                            channels
+                                .inbound
+                                .send(
+                                    NetworkMessage::Message {
+                                        message: received, 
+                                        peer_id: propagation_source.to_bytes(),
+                                    }
+                                ).await?;
                         }
 
                         // Handle req and res events
@@ -408,12 +416,12 @@ mod tests {
         };
         let first_request = tokio::spawn(async move {
             first_request_handle
-                .request(responder_peer, NetworkRequest::GetBlockInfo(7))
+                .request(responder_peer.to_bytes(), NetworkRequest::GetBlockInfo(7))
                 .await
         });
         let second_request = tokio::spawn(async move {
             second_request_handle
-                .request(responder_peer, NetworkRequest::GetProposal([42; 32]))
+                .request(responder_peer.to_bytes(), NetworkRequest::GetProposal([42; 32]))
                 .await
         });
 
@@ -469,7 +477,7 @@ mod tests {
 
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),
-            handle.request(PeerId::random(), NetworkRequest::GetBlockInfo(0)),
+            handle.request(PeerId::random().to_bytes(), NetworkRequest::GetBlockInfo(0)),
         )
         .await;
 

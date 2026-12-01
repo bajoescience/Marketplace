@@ -34,7 +34,10 @@ pub enum NetworkResponse {
 // Informs a marketlace node about something
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub enum NetworkMessage {
-    Message(ProtocolMessage),
+    Message{
+        message: ProtocolMessage, 
+        peer_id: Vec<u8>,
+    },
     Request {
         peer: Vec<u8>,
         req: NetworkRequest,

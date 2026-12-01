@@ -64,31 +64,6 @@ impl BlockInfo {
     pub fn validators(&self) -> &Whiteroom<ValidatedWR, WHITEROOM_MAX> {
         &self.validators
     }
-
-    pub fn verify(&self, prev_header: BlockHeader) -> AgentResult<()> {
-        let Some(header) = self.header() else {
-            return Err(format!(
-                "Error: Blockinfo validators are not in consensus"
-            ))
-        };
-
-        let block_id = match self.proposal() {
-            Some(proposal) => {
-                proposal.block().id()
-            },
-            None => {
-                Block::empty(&prev_header).id()
-            }
-        };
-
-        if block_id != header.id() {
-            return Err(format!(
-                "Error: Block does not match validator consensus"
-            ))
-        }
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ pub use self::proposed::ProposedBlock;
 
 pub use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 
-use std::{cmp::Ordering, todo};
+use std::{cmp::Ordering};
 use tokio::sync::{Notify, RwLock, RwLockReadGuard};
 
 use marketplace_primitives::{
@@ -137,7 +137,7 @@ impl Mempool {
     }
 
     /// If validated list has reached consensus, get blockinfo
-    pub async fn wait_for_consensus_validated(&self) -> BlockInfo {
+    pub async fn wait_for_consensus_validated(&self) -> Option<BlockInfo> {
         self.notify().await.validator_notify.notified().await;
 
         self.get_blockinfo().await
@@ -151,7 +151,7 @@ impl Mempool {
     /// Get block info from a list of validators.
     /// If the mempool does not contain the chosen block
     /// fetch it from the network by request.
-    pub async fn get_blockinfo(&self) -> BlockInfo {
+    pub async fn get_blockinfo(&self) -> Option<BlockInfo> {
         // Validators
         let validators = self.get_validators();
 
@@ -163,17 +163,21 @@ impl Mempool {
 
         match &proposal {
             Some(proposal) => {
-                // If self does not hold the proposal with a similar block
-                // try to receive block
                 if proposal.block().id() != block_id {
-                    // Request proposal
-                    todo!()
+                    // This means that the proposal
+                    // does not agree with the consensus
+                    // we return None, we can later receive the 
+                    // correct blockinfo later
+                    return None;
                 }
             },
             None => {}
         };
 
-        BlockInfo::new(proposal, validators)
+        Some(
+            BlockInfo::new(proposal, validators)
+        )
+        
     }
 }
 

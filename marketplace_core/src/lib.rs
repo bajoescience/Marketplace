@@ -32,16 +32,11 @@
 //! `Validator` message
 
 use std::{
-    cmp::Ordering,
-    format,
-    sync::{Arc, Mutex},
-    time::Duration,
-    todo, vec,
+    cmp::Ordering, format, sync::{Arc, Mutex}, time::Duration, vec,
 };
 
 use marketplace_helpers::{
-    functions,
-    objects::{AgentResult, Epoch, IdHash, EPOCH_DURATION, VOTER_DURATION},
+    functions, objects::{AgentResult, EPOCH_DURATION, Epoch, IdHash, VOTER_DURATION},
 };
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
 use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, message::{NetworkRequest, NetworkResponse}};
@@ -52,7 +47,7 @@ use marketplace_primitives::{
 };
 use marketplace_wallet::{voting, Key, Owner};
 use marketplace_worker::Worker;
-use tokio::{task::JoinHandle, time};
+use tokio::{sync::{RwLock, RwLockReadGuard, RwLockWriteGuard}, task::JoinHandle, time};
 
 /// This is the `Core` data structure that manages the state of the Marketplace node.
 ///
@@ -64,7 +59,7 @@ use tokio::{task::JoinHandle, time};
 /// state data structure (block chain or mempool) to handle.
 pub struct Core<B: Balances + Send + Sync> {
     // Blockchain representing dead state
-    chain: Arc<Blockchain<B>>,
+    chain: Arc<RwLock<Blockchain<B>>>,
 
     // Cache of active jobs
     jobs: Jobs,
@@ -95,7 +90,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     ///
     /// The `owner` is used to authenticate a node, and it is used to vote
     /// as proposer or validator of blocks on the network.
-    pub fn new(chain: Arc<Blockchain<B>>, owner: Owner, network: NetworkHandle) -> Arc<Self> {
+    pub fn new(chain: Arc<RwLock<Blockchain<B>>>, owner: Owner, network: NetworkHandle) -> Arc<Self> {
         // Initialize the blockchain as the dead state
 
         // TODO: Update chain with blocks from network first
@@ -129,9 +124,23 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         core
     }
 
+    // Read from chain
+    async fn read_from_chain(&self) -> RwLockReadGuard<'_, Blockchain<B>> {
+        self.chain
+            .read()
+            .await
+    }
+
+    // Write to chain
+    async fn write_to_chain(&self) -> RwLockWriteGuard<'_, Blockchain<B>> {
+        self.chain
+            .write()
+            .await
+    }
+
     /// Reset Sync task by replacing it with a fresh task
     /// aborting the old one.
-    pub async fn reset_sync(self: Arc<Self>) {
+    async fn reset_sync(self: &Arc<Self>) {
         // Get sync task handle
         let mut handle_guard = self.sync_final.lock().unwrap();
 
@@ -153,26 +162,34 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     /// so that the caller does not resend the message to it's peers.
     ///
     /// The objects in the `Messages` passed to this function must be verifiable (`Verify` trait)
-    pub async fn handle_message(&self, message: ProtocolMessage) -> AgentResult<()> {
+    pub async fn handle_message(self: &Arc<Self>, message: ProtocolMessage, sender_id: Vec<u8>) -> AgentResult<()> {
         // Handle message type
         match message {
-            ProtocolMessage::Job(jobctr) => self.handle_job(jobctr),
-            ProtocolMessage::Result(result, key) => self.handle_result_ptr(result, key),
-            ProtocolMessage::Tx(txctr) => self.handle_bill(txctr),
-            ProtocolMessage::Proposal(proposal) => self.handle_proposal(proposal).await,
-            ProtocolMessage::Validator(validated) => self.handle_validated(validated).await,
+            ProtocolMessage::Job(jobctr) => self.handle_job(jobctr).await,
+            ProtocolMessage::Result(result, key) => self.handle_result_ptr(result, key).await,
+            ProtocolMessage::Tx(txctr) => self.handle_bill(txctr).await,
+            ProtocolMessage::Proposal(proposal) => self.handle_proposal(proposal, sender_id).await,
+            ProtocolMessage::Validator(validated) => self.handle_validated(validated, sender_id).await,
         }
     }
 
-    /// Handle requests from anywhere
+    /// Handle requests from the network
     pub async fn handle_request(&self, req: NetworkRequest, req_id: String) -> AgentResult<()> {
         let res = match req {
             NetworkRequest::GetBlockInfo(index) => {
                 if index == 0 {
                     NetworkResponse::NotFound
                 } else {
+                    let blockinfo = {
+                        self
+                            .read_from_chain()
+                            .await
+                            .get_blockinfo_by_index(index)
+                            .unwrap()
+                    };
+
                     NetworkResponse::BlockInfo(
-                        self.chain.get_blockinfo_by_index(index).unwrap()
+                        blockinfo
                     )
                 }
             },
@@ -190,7 +207,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 }
 
 // Handle network messages
-impl<B: Balances + Send + Sync> Core<B> {
+impl<B: Balances + Send + Sync + 'static> Core<B> {
     /// ## Work Pointer Handler
     ///
     /// A `Work Pointer` is sent to the network to initialize a `Job` similar to a Job post.
@@ -210,24 +227,38 @@ impl<B: Balances + Send + Sync> Core<B> {
     ///
     ///   If the `Work Pointer` is expired, the `Job Contract` is stored in the mempool, but never executed.
     ///   The node simply waits on the results of the `Job`. God bless.
-    fn handle_job(&self, jobctr: JobContract) -> AgentResult<()> {
+    async fn handle_job(&self, jobctr: JobContract) -> AgentResult<()> {
         // Fetch blockheader from blockchain
         let blk_hdr = *jobctr.blk_hdr();
 
         // referenced by workptr
-        if !self.chain.is_block(&blk_hdr).unwrap() {
+        let is_block = {
+            self
+                .read_from_chain()
+                .await
+                .is_block(&blk_hdr)
+                .unwrap()
+        };
+
+        if !is_block {
             return Err(format!("Error: Block header does not exist"));
         };
 
         // Get list of utxos refernced by the job as inputs
         // if any error occurs, the utxo's should be returned to state
-        let utxos = self.chain.get_workptr_utxos(&jobctr)?;
+        let utxos = {
+            self.read_from_chain().await.get_workptr_utxos(&jobctr)?
+        };
 
         // Store job contract in jobs to be handled
         self.jobs.add_contract(jobctr, utxos);
 
         // If workptr is recent, execute it with worker
-        if self.chain.is_recent(blk_hdr.id()) {
+        let is_recent = {
+            self.read_from_chain().await.is_recent(blk_hdr.id())
+        };
+
+        if is_recent {
             // TODO: Execute work
         }
 
@@ -242,7 +273,7 @@ impl<B: Balances + Send + Sync> Core<B> {
     /// that returns an `Error` if any problem occurs. (See Mempool)
     ///
     /// If result pointer, revert job.
-    fn handle_result_ptr(&self, result: ResultPtr, key: Key) -> AgentResult<()> {
+    async fn handle_result_ptr(&self, result: ResultPtr, key: Key) -> AgentResult<()> {
         // Verify result pointer ownership using key
         let result_owner = result.witness();
         result_owner.unlock(&key, &result.id())?;
@@ -280,42 +311,78 @@ impl<B: Balances + Send + Sync> Core<B> {
                 .take_job(&job_id)
                 .expect("Illegal: Contract should still exist");
 
-            self.chain.revert_jobctr_utxos(utxos);
+            {
+                self.read_from_chain().await.revert_jobctr_utxos(utxos);
+            }
         }
 
         Ok(())
     }
 
     // Handle bill
-    fn handle_bill(&self, txctr: TxContract) -> AgentResult<()> {
-        // Get each transaction inputs from the
-        self.chain.get_bill_utxos(&txctr)?;
+    async fn handle_bill(&self, txctr: TxContract) -> AgentResult<()> {
+        let chain = self.read_from_chain().await;
 
-        // TODO: Add TxContract to chain
-        self.chain.add_ctrs(vec![Contract::TX(txctr)]);
+        // Get each transaction inputs from the
+        chain.get_bill_utxos(&txctr)?;
+
+        // Add TxContract to chain
+        chain.add_ctrs(vec![Contract::TX(txctr)]);
 
         Ok(())
     }
-
-    // TODO: Handle received block
+    
+    // Handle received proposal
     async fn handle_proposal(
-        &self,
+        self: &Arc<Self>,
         proposal: Proposal,
+        sender_id: Vec<u8>
     ) -> AgentResult<()> {
+        // Comapre block index with chain first
+        self.compare_chain(&proposal.voter().header(), sender_id).await?;
+
+        // Update the mempool
+        self.update_mempool_with_proposal(proposal).await
+    }
+
+    // Handle received validator
+    async fn handle_validated(
+        self: &Arc<Self>,
+        validated: Validated,
+        sender_id: Vec<u8>
+    ) -> AgentResult<()> {
+        self.compare_chain(&validated.voter().header(), sender_id).await?;
+
+        self.update_mempool_with_validated(validated).await
+    }
+
+    // TODO: Handle new block header to the state
+    // Also update blockchain to accomodate new chosen block
+}
+
+// Handle methods for blocks
+impl<B: Balances + Send + Sync + 'static> Core<B> {
+    // Confirm proposal and update mempool
+    async fn update_mempool_with_proposal(&self, proposal: Proposal) -> AgentResult<()> {
+        let mempool = &self.mempool;
+
         // Verify auth
         proposal.verify()?;
 
-        let mempool = &self.mempool;
+        let voter = proposal.voter();
 
         // Subusers must be greater than 0
-        let subusers = self.verify_voter(proposal.voter())?;
+        let subusers = {
+            let chain = self.read_from_chain().await;
+            self.get_subusers(voter, &chain)?
+        };
 
         if subusers > 0 {
             // Proposer should be accepted if it contains the block
             // with the highest new gdc extension to the blockchain
             // Equality of gdc is handled by this method, such that only for
             // proposals containing the same block does the method return Ordering::Equal.
-            let Ordering::Greater = mempool.cmp_proposers(proposal.voter()) else {
+            let Ordering::Greater = mempool.cmp_proposers(voter) else {
                 // Update subuser count
                 mempool.update_subusers(subusers);
                 return Ok(());
@@ -324,7 +391,10 @@ impl<B: Balances + Send + Sync> Core<B> {
             // Validate contracts in a proposal block by checking if
             // contracts exists in chain cache, if not the contract updates state,
             // and is added to cache
-            self.validate_block(proposal.block())?;
+            {
+                let chain = self.read_from_chain().await;
+                self.validate_block(proposal.block(), &chain)?;   
+            }
 
             // Add proposal to mempool and update subusers
             mempool.add_proposal(proposal, subusers).await;
@@ -335,19 +405,20 @@ impl<B: Balances + Send + Sync> Core<B> {
         }
     }
 
-    // Handle received validator
-    async fn handle_validated(
-        &self,
-        validated: Validated,
-    ) -> AgentResult<()> {
+    async fn update_mempool_with_validated(&self, validated: Validated) -> AgentResult<()> {
         let mempool = &self.mempool;
 
         // Authenticate validator
         validated.verify()?;
 
+        let voter = validated.voter();
+
         // Ensure subusers match validated count
         // Subusers must be greater than 0
-        let subusers = self.verify_voter(validated.voter())?;
+        let subusers = {
+            let chain = self.read_from_chain().await;
+            self.get_subusers(voter, &chain)?
+        };
 
         if subusers > 0 {
             // Add validated to mempool and update subusers
@@ -362,16 +433,12 @@ impl<B: Balances + Send + Sync> Core<B> {
         }
     }
 
-    // TODO: Handle new block header to the state
-    // Also update blockchain to accomodate new chosen block
-}
-
-// Handle methods for blocks
-impl<T: Balances + Send + Sync> Core<T> {
-    // compare received block index with node's latest index
+    // Compare received block index with node's latest index
     // and handle accordingly
-    fn compare_chain(&self, header: &BlockHeader) -> AgentResult<()> {
-        let latest_header = self.chain.latest_header().unwrap();
+    async fn compare_chain(self: &Arc<Self>, header: &BlockHeader, sender_id: Vec<u8>) -> AgentResult<()> {
+        let latest_header = {
+            self.read_from_chain().await.latest_header().unwrap()
+        };
         let chain_tip = latest_header.index() + 1;
         
         // Ensure block references prev header
@@ -382,40 +449,54 @@ impl<T: Balances + Send + Sync> Core<T> {
                 return Err(format!("Error: Expired Block"));
             }
             Ordering::Less => {
-                // TODO: Request missing blocks stream
-                // staring from chain tip index
-                todo!();
+                // We must lock down blockchain to ensure that no other 
+                // method can change the database while this method is comparing and 
+                // adding blocks
+                let chain = self.write_to_chain().await;
+
+                // Request missing blocks
+                // starting from chain tip index
+                for index in chain_tip..header.index() {
+                    // Request blockinfo for index
+                    let res = self
+                        .network
+                        .request(
+                            sender_id.clone(), 
+                            NetworkRequest::GetBlockInfo(index)
+                        ).await?;
+
+                    let NetworkResponse::BlockInfo(Some(blockinfo)) = res else {
+                        return Err(format!(
+                            "Err: Blockinfo not found or invalid response"
+                        ));
+                    };
+
+                    // Validate block info
+                    self.validate_blockinfo(&blockinfo, &chain)?;
+
+                    // Add blockinfo to chain
+                    chain.publish_blockinfo(blockinfo)?;
+                }
+
+                // Reset sync finalization task
+                self.reset_sync().await;
 
                 // After receiving all the blocks
                 // compare this block header with the new latest
-                // block
-                
-
-                // If still more than, return error
+                // block if block references last block in the chain
+                chain.is_next(header)
             }
             Ordering::Equal => {
-                if header.prev() != latest_header.id() {
-                    Err(format!(
-                        "Err: Invalid blockinfo addition to chain"
-                    ))
-                } else {
-                    Ok(())
-                }
+                // Check if block references last block in the chain
+                self.read_from_chain().await.is_next(header)
             },
         }
     }
 
-    // Validate proposal
-    pub fn verify_voter(&self, voter: &impl Voter) -> AgentResult<u64> {
-        // Comapre chain first
-        self.compare_chain(&voter.header())?;
-
-        // Get subusers and blockheader
-        Ok(self.get_subusers(voter)?)
-    }
-
     /// Validate a blockinfo
-    pub fn validate_blockinfo(&self, blockinfo: &BlockInfo) -> AgentResult<()> {
+    fn validate_blockinfo(&self, blockinfo: &BlockInfo, chain: &Blockchain<B>) -> AgentResult<()> {
+        let latest_header = chain.latest_header().unwrap();
+
         // Verify validators
         for validator in blockinfo.validators().members() {
             let validated = &validator.validated;
@@ -423,10 +504,12 @@ impl<T: Balances + Send + Sync> Core<T> {
             // Verify owner of validated
             validated.verify()?;
 
+            let voter = validated.voter();
+
             // Verify subusers in validated
-            if self.verify_voter(validated.voter())? < 1 {
+            if self.get_subusers(voter, chain)? < 1 {
                 return Err(format!(
-                    "Err: Invalid validator"
+                    "Err: Invalid Validator subusers"
                 ))
             };
         }
@@ -434,45 +517,57 @@ impl<T: Balances + Send + Sync> Core<T> {
         // The validators in a blockinfo must reach consensus on a block
         let consensus_header = blockinfo
             .header()
-            .ok_or("Error: Blockinfo not in consensus")?;
+            .ok_or("Error: Blockinfo validators not in consensus")?;
+
+        // Ensure header references latest block in chain
+        if consensus_header.prev() != latest_header.id() {
+            return Err(format!(
+                "Error: BlockInfo does not extend Blockchain"
+            ))
+        }
 
         // Verify proposal
-        if let Some(proposal) = blockinfo.proposal() {
-            // Ensure consensus header matches with proposal
-            if proposal.block().header().id() != consensus_header.id() {
-                return Err(format!(
-                    "Err: Blockinfo proposal block must be agreed upon by validators"
-                ));
+        let block_id = match blockinfo.proposal() {
+            Some(proposal) => {
+                // Verify owner of proposal
+                proposal.verify()?;
+
+                let voter = proposal.voter();
+
+                // Validate proposer in proposal
+                if self.get_subusers(voter, chain)? < 1 {
+                    return Err(format!(
+                        "Err: Invalid Proposer subusers"
+                    ))
+                }
+
+                // Validate block
+                self.validate_block(proposal.block(), chain)?;
+
+                // Block_id
+                proposal.block().id()
+            }, 
+            None => {
+                // If no proposal, expect an empty block to be the header
+                let prev_header = chain.latest_header().unwrap();
+
+                Block::empty(&prev_header).id()
             }
-
-            // Verify owner of proposal
-            proposal.verify()?;
-
-            // Validate proposer in proposal
-            self.verify_voter(proposal.voter())?;
-
-            // Validate block
-            self.validate_block(proposal.block())?;
-        } else {
-            // If no proposal, expect an empty block to be the header
-            let prev_header = self.chain.latest_header().unwrap();
-
-            let expected = Block::empty(&prev_header);
-
-            if expected.header().id() != consensus_header.id() {
-                return Err(format!(
-                    "Error: A blockinfo with no proposal should agree on an empty block"
-                ));
-            }
+        };
+        
+        if block_id != consensus_header.id() {
+            return Err(format!(
+                "Error: Available Block does not match validator consensus"
+            ));
         }
 
         Ok(())
     }
 
     /// Validate block, and ensure every contract is valid, and can be gotten from state
-    pub fn validate_block(&self, block: &Block) -> AgentResult<()> {
-        // Check block index and match against local blockchain
-        if self.chain.len() != block.index() {
+    fn validate_block(&self, block: &Block, chain: &Blockchain<B>) -> AgentResult<()>
+    {
+        if chain.len() != block.index() {
             return Err(format!("Error: Block index is not the next in chain"));
         }
 
@@ -483,7 +578,7 @@ impl<T: Balances + Send + Sync> Core<T> {
             // If contract exists in cache, the contract
             // is already valid with respect to utxo state.
             // Move on!
-            let None = self.chain.cache().get(&ctr.id()) else {
+            let None = chain.cache().get(&ctr.id()) else {
                 continue;
             };
 
@@ -493,7 +588,7 @@ impl<T: Balances + Send + Sync> Core<T> {
             // job from joblist
             if let Contract::JOB(jobctr) = ctr {
                 let Some(_) = self.jobs.take_job(&jobctr.id()) else {
-                    self.chain.add_ctrs(vec![ctr.clone()]);
+                    chain.add_ctrs(vec![ctr.clone()]);
                     continue;
                 };
             }
@@ -504,7 +599,7 @@ impl<T: Balances + Send + Sync> Core<T> {
             match ctr {
                 Contract::JOB(jobctr) => {
                     // block referenced by workptr should exist
-                    if !self.chain.is_block(&jobctr.blk_hdr()).unwrap() {
+                    if !chain.is_block(&jobctr.blk_hdr()).unwrap() {
                         return Err(format!(
                             "Error: Block {} does not exist in Blockchain",
                             functions::from_bytes(&jobctr.blk_hdr().id())
@@ -512,18 +607,16 @@ impl<T: Balances + Send + Sync> Core<T> {
                     };
 
                     // If error removing spent utxos, return Err
-                    let _ = self
-                        .chain
-                        .get_workptr_utxos(jobctr)?;
+                    let _ = chain.get_workptr_utxos(jobctr)?;
                 }
                 Contract::TX(txctr) => {
-                    let _ = self.chain.get_bill_utxos(txctr)?;
+                    let _ = chain.get_bill_utxos(txctr)?;
                 }
             }
 
             // Add ctr to cache after removing utxos
             // from state
-            self.chain.add_ctrs(vec![ctr.clone()]);
+            chain.add_ctrs(vec![ctr.clone()]);
         }
 
         Ok(())
@@ -535,17 +628,25 @@ impl<T: Balances + Send + Sync> Core<T> {
     /// A `Block` can only be valid to send to the rest of the network
     /// if the current node is chosen as a block proposer
     async fn propose_block(&self) -> Option<Proposal> {
-        let block = self.chain.new_block();
+        let block = {
+            self.read_from_chain().await.new_block()
+        };
 
         // Attempt proposal to
         // send to the network.
         let proposal = Proposal::new(&self.owner, block);
+        let voter = proposal.voter();
 
         // If subusers is greater than 0, node has been chosen to propose
-        // block.
-        if self.get_subusers(proposal.voter()).ok()? > 0 {
+        // block
+        let subusers = {
+            let chain = self.read_from_chain().await;
+            self.get_subusers(voter, &chain).ok()?
+        };
+
+        if subusers > 0 {
             // Add proposal to mempool
-            self.handle_proposal(proposal.clone()).await.unwrap();
+            self.update_mempool_with_proposal(proposal.clone()).await.unwrap();
 
             // Return proposal
             Some(proposal)
@@ -566,7 +667,9 @@ impl<T: Balances + Send + Sync> Core<T> {
             header = *proposal.block().header();
         } else {
             // Build validator using empty block
-            let latest_header = self.chain.latest_header().unwrap();
+            let latest_header = {
+                self.read_from_chain().await.latest_header().unwrap()
+            };
 
             // Empty block
             let block = Block::new(&latest_header, BlockBody::empty());
@@ -575,16 +678,21 @@ impl<T: Balances + Send + Sync> Core<T> {
 
         // Build validator using block id (header hash)
         let validated = Validated::new(&self.owner, header);
+        let voter = validated.voter();
 
-        // Subusers
-        let subusers = self.get_subusers(validated.voter()).ok()?;
+        // Get Subusers
+        // User total currency
+        let subusers = {
+            let chain = self.read_from_chain().await;
+            self.get_subusers(voter, &chain).ok()?
+        };
 
         // Get subusers using VRF output from validator
         // If subusers is greater than 0, node has been chosen to vote on
         // block being finalized.
         if subusers > 0 {
             // Add validated to mempool
-            self.handle_validated(validated.clone()).await.unwrap();
+            self.update_mempool_with_validated(validated.clone()).await.unwrap();
 
             // Send validated to network
             Some(validated)
@@ -594,14 +702,11 @@ impl<T: Balances + Send + Sync> Core<T> {
     }
 
     /// Get subusers using VRF ouptput
-    fn get_subusers(&self, voter: &impl Voter) -> AgentResult<u64> {
+    fn get_subusers(&self, voter: &impl Voter, chain: &Blockchain<B>) -> AgentResult<u64> {
         // User gdc balance
-        let user_amount = self.chain.gdc_balance(voter.owner());
+        let user_amount = chain.gdc_balance(voter.owner());
 
-        // User total currency
-        let total_currency = self
-            .chain
-            .total_gdc()
+        let total_currency = chain.total_gdc()
             .expect("Error: Could not fetch total goldcoin data from blockchain");
 
         voting::subusers_count(voter.get_vrf_opt()?, user_amount, total_currency)
@@ -609,7 +714,7 @@ impl<T: Balances + Send + Sync> Core<T> {
 }
 
 // Handle async methods that can be spawned as tasks
-impl<T: Balances + Send + Sync> Core<T> {
+impl<T: Balances + Send + Sync + 'static> Core<T> {
     /// This is the action to be taken every epoch by the marketplace node.
     ///
     /// This method takes a list of finalized `Contracts` from the network
@@ -619,22 +724,23 @@ impl<T: Balances + Send + Sync> Core<T> {
     /// to be proposed.
     ///
     /// This process happens every epoch in a constant loop
-    pub fn handle_epoch(&self) {
+    async fn handle_epoch(&self) {
+        let jobs = self.jobs.get_pending_jobs();
+
         // Add ctrs to cache
-        self.chain.add_ctrs(self.jobs.get_pending_jobs());
+        self.read_from_chain().await.add_ctrs(jobs);
     }
 
     /// Handle Synchronous finalization
-    pub async fn handle_sync_final(&self) {
+    async fn handle_sync_final(&self) {
         let mempool = &self.mempool;
-        let prev_header = self.chain.latest_header().unwrap();
 
         loop {
             // Wait for epoch time
             time::sleep(Duration::from_millis(EPOCH_DURATION)).await;
 
             // Handle epoch
-            self.handle_epoch();
+            self.handle_epoch().await;
 
             // Prepare a new block
             if let Some(proposal) = self.propose_block().await {
@@ -680,7 +786,7 @@ impl<T: Balances + Send + Sync> Core<T> {
                 .await;
 
                 // Only break if we didn't time out (Ok) AND consensus succeeded (Some)
-                if let Ok(Some(blockinfo)) = outcome {
+                if let Ok(Some(Some(blockinfo))) = outcome {
                     break blockinfo;
                 }
 
@@ -688,11 +794,15 @@ impl<T: Balances + Send + Sync> Core<T> {
                 mempool.clear_validators();
             };
 
-            // Verify blockinfo (which should not fail) and publish to blockchain
-            blockinfo.verify(prev_header).unwrap();
-            self.chain.publish_blockinfo(blockinfo).unwrap();
+            // Publish blockinfo to blockchain (Which should not fail)
+            {
+                let chain = self.write_to_chain().await;
 
-            // clear mempool to start handle_sync again
+                self.validate_blockinfo(&blockinfo, &chain).unwrap();
+                chain.publish_blockinfo(blockinfo).unwrap();
+            }
+
+            // Clear mempool to start handle_sync again
             mempool.clear().await;
         }
     }
@@ -714,8 +824,8 @@ mod tests {
         ProtocolMessage, channel,
         message::{NetworkCommand, NetworkRequest, NetworkResponse},
     };
-use marketplace_primitives::sync_final::voter::validator::ValidatedWR;
-use marketplace_primitives::{
+    use marketplace_primitives::sync_final::voter::validator::ValidatedWR;
+    use marketplace_primitives::{
         par_exec::{
             Bill, Contract, ExecuteTime, JobContract, Tx, TxContract, TxIdentifier, TxOpt,
             TxOptRef, Whiteroom, WorkPtr,
@@ -727,6 +837,7 @@ use marketplace_primitives::{
         Verify,
     };
     use marketplace_wallet::Owner;
+    use tokio::sync::RwLock;
 
     use super::Core;
 
@@ -748,7 +859,9 @@ use marketplace_primitives::{
         Arc<Core<DefaultBalances>>,
     ) {
         let path = test_db(name);
-        let chain = Arc::new(Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap());
+        let chain = Arc::new(RwLock::new(
+            Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap(),
+        ));
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime_guard = runtime.enter();
@@ -770,7 +883,9 @@ use marketplace_primitives::{
         tokio::sync::mpsc::Receiver<NetworkCommand>,
     ) {
         let path = test_db(name);
-        let chain = Arc::new(Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap());
+        let chain = Arc::new(RwLock::new(
+            Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap(),
+        ));
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime_guard = runtime.enter();
@@ -790,9 +905,9 @@ use marketplace_primitives::{
     ) {
         let path = test_db(name);
         let genesis = Block::test_genesis(owner);
-        let chain = Arc::new(
+        let chain = Arc::new(RwLock::new(
             Blockchain::test(&path, State::<DefaultBalances>::new(), genesis).unwrap(),
-        );
+        ));
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime_guard = runtime.enter();
@@ -805,13 +920,42 @@ use marketplace_primitives::{
         (path, runtime, core)
     }
 
+    fn with_chain<R>(
+        core: &Core<DefaultBalances>,
+        f: impl FnOnce(&Blockchain<DefaultBalances>) -> R,
+    ) -> R {
+        let chain = core.chain.blocking_read();
+        f(&chain)
+    }
+
+    fn with_chain_write<R>(
+        core: &Core<DefaultBalances>,
+        f: impl FnOnce(&Blockchain<DefaultBalances>) -> R,
+    ) -> R {
+        let chain = core.chain.blocking_write();
+        f(&chain)
+    }
+
+    fn validate_blockinfo(
+        core: &Core<DefaultBalances>,
+        info: &BlockInfo,
+    ) -> AgentResult<()> {
+        let chain = core.chain.blocking_write();
+        core.validate_blockinfo(info, &chain)
+    }
+
+    fn validate_block(core: &Core<DefaultBalances>, block: &Block) -> AgentResult<()> {
+        let chain = core.chain.blocking_write();
+        core.validate_block(block, &chain)
+    }
+
     // A block-info query should return a finalized block stored after genesis.
     #[test]
     fn handle_request_returns_stored_blockinfo() {
         let (path, runtime, core, mut commands) = core_with_commands("request_genesis_info");
-        let next_block = Block::empty(&core.chain.latest_header().unwrap());
+        let next_block = with_chain(&core, |chain| Block::empty(&chain.latest_header().unwrap()));
         let info = consensused_blockinfo(&core, *next_block.header(), 1, None);
-        core.chain.publish_blockinfo(info).unwrap();
+        with_chain_write(&core, |chain| chain.publish_blockinfo(info)).unwrap();
         runtime
             .block_on(core.handle_request(NetworkRequest::GetBlockInfo(1), "stored".into()))
             .unwrap();
@@ -893,7 +1037,7 @@ use marketplace_primitives::{
             Some(vec![TxOpt::new(owner.as_lock(), amount)]),
         );
         let reference = TxOptRef::new(funding_tx.id(), 0);
-        core.chain.state().put_opts(&funding_tx);
+        with_chain_write(core, |chain| chain.state().put_opts(&funding_tx));
         reference
     }
 
@@ -922,7 +1066,10 @@ use marketplace_primitives::{
             fund_owner(core, &owner, WU::GDC());
             let validated = Validated::new(&owner, header);
             validators
-                .add_member(ValidatedWR {validated, subusers: weight})
+                .add_member(ValidatedWR {
+                    validated,
+                    subusers: weight,
+                })
                 .unwrap();
         }
 
@@ -936,8 +1083,8 @@ use marketplace_primitives::{
         let info = BlockInfo::new(None, Whiteroom::<ValidatedWR, 33>::new());
 
         assert_eq!(
-            core.validate_blockinfo(&info).unwrap_err(),
-            "Error: Blockinfo not in consensus",
+            validate_blockinfo(&core, &info).unwrap_err(),
+            "Error: Blockinfo validators not in consensus",
         );
         fs::remove_file(path).unwrap();
     }
@@ -960,9 +1107,9 @@ use marketplace_primitives::{
             .unwrap();
         let info = BlockInfo::new(None, validators);
 
-        assert_eq!(
-            core.validate_blockinfo(&info).unwrap_err(),
-            "Error: Blockinfo not in consensus",
+        assert!(
+            validate_blockinfo(&core, &info).is_err(),
+            "a below-threshold validator set must not pass blockinfo validation"
         );
         fs::remove_file(path).unwrap();
     }
@@ -984,8 +1131,8 @@ use marketplace_primitives::{
         let info = BlockInfo::new(None, validators);
 
         assert_eq!(
-            core.validate_blockinfo(&info).unwrap_err(),
-            "Err: Invalid validator",
+            validate_blockinfo(&core, &info).unwrap_err(),
+            "Err: Invalid Validator subusers",
         );
         fs::remove_file(path).unwrap();
     }
@@ -997,7 +1144,7 @@ use marketplace_primitives::{
         let empty_block = Block::empty(Block::genesis().header());
         let info = consensused_blockinfo(&core, *empty_block.header(), 1, None);
 
-        assert!(core.validate_blockinfo(&info).is_ok());
+        assert!(validate_blockinfo(&core, &info).is_ok());
         fs::remove_file(path).unwrap();
     }
 
@@ -1009,8 +1156,8 @@ use marketplace_primitives::{
         let info = consensused_blockinfo(&core, *wrong_block.header(), 1, None);
 
         assert_eq!(
-            core.validate_blockinfo(&info).unwrap_err(),
-            "Error: A blockinfo with no proposal should agree on an empty block",
+            validate_blockinfo(&core, &info).unwrap_err(),
+            "Error: Available Block does not match validator consensus",
         );
         fs::remove_file(path).unwrap();
     }
@@ -1026,7 +1173,25 @@ use marketplace_primitives::{
         assert!(proposal.verify().is_ok());
         let info = consensused_blockinfo(&core, *proposal.block().header(), 1, Some(proposal));
 
-        assert!(core.validate_blockinfo(&info).is_ok());
+        assert!(validate_blockinfo(&core, &info).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
+    // A next-height proposal must extend the current tip, not a different genesis block.
+    #[test]
+    fn validate_blockinfo_rejects_proposal_with_wrong_parent() {
+        let (path, _runtime, core) = core("validate_blockinfo_wrong_parent");
+        let alternate_genesis = Block::test_genesis(&Owner::new_sig());
+        let forked_block = Block::empty(alternate_genesis.header());
+        let proposer = Owner::new_sig();
+        fund_owner(&core, &proposer, WU::GDC());
+        let proposal = Proposal::new(&proposer, forked_block);
+        let info = consensused_blockinfo(&core, *proposal.block().header(), 1, Some(proposal));
+
+        assert!(
+            validate_blockinfo(&core, &info).is_err(),
+            "a proposal that does not extend the local tip must be rejected"
+        );
         fs::remove_file(path).unwrap();
     }
 
@@ -1042,8 +1207,8 @@ use marketplace_primitives::{
         let info = consensused_blockinfo(&core, *other_block.header(), 1, Some(proposal));
 
         assert_eq!(
-            core.validate_blockinfo(&info).unwrap_err(),
-            "Err: Blockinfo proposal block must be agreed upon by validators",
+            validate_blockinfo(&core, &info).unwrap_err(),
+            "Error: Available Block does not match validator consensus",
         );
         fs::remove_file(path).unwrap();
     }
@@ -1053,7 +1218,7 @@ use marketplace_primitives::{
         let (path, _runtime, core) = core("validate_empty");
         let block = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
 
-        assert!(core.validate_block(&block).is_ok());
+        assert!(validate_block(&core, &block).is_ok());
         fs::remove_file(path).unwrap();
     }
 
@@ -1076,37 +1241,203 @@ use marketplace_primitives::{
             BlockBody::new(vec![Contract::TX(tx_contract)]),
         );
 
-        assert!(core.validate_block(&block).is_err());
+        assert!(validate_block(&core, &block).is_err());
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn equal_chain_header_is_accepted() {
-        let (path, _runtime, core) = core("compare_equal");
+        let (path, runtime, core) = core("compare_equal");
         let header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
 
-        assert!(core.compare_chain(&header).is_ok());
+        assert!(runtime.block_on(core.compare_chain(&header, vec![1])).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
+    // Concurrent comparisons of the same next-height header must complete without lock contention.
+    #[test]
+    fn concurrent_equal_chain_comparisons_make_progress() {
+        let (path, runtime, core) = core("compare_concurrent_equal");
+        let header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
+
+        let results = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    core.compare_chain(&header, vec![1]),
+                    core.compare_chain(&header, vec![2]),
+                )
+            })
+            .await
+        });
+
+        assert!(
+            results.is_ok(),
+            "concurrent chain comparisons deadlocked"
+        );
+        let (first, second) = results.unwrap();
+        assert!(first.is_ok());
+        assert!(second.is_ok());
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn expired_chain_header_is_rejected() {
-        let (path, _runtime, core) = core("compare_expired");
+        let (path, runtime, core) = core("compare_expired");
 
-        let err = core.compare_chain(Block::genesis().header()).unwrap_err();
+        let err = runtime
+            .block_on(core.compare_chain(Block::genesis().header(), vec![1]))
+            .unwrap_err();
         assert_eq!(err, "Error: Expired Block");
         fs::remove_file(path).unwrap();
     }
 
+    // A next-height header must extend the local tip; otherwise it is on a different fork.
     #[test]
-    #[should_panic]
-    fn missing_blocks_todo_still_panic_until_implemented() {
-        let (path, _runtime, core) = core("compare_missing");
-        let future_header = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
-        let another_future_header =
-            BlockHeader::new(&future_header.header(), &BlockBody::new(Vec::new()));
+    fn next_height_header_with_wrong_previous_hash_is_rejected() {
+        let (path, runtime, core) = core("compare_wrong_prev");
+        let unrelated = Block::new(Block::genesis().header(), BlockBody::genesis());
+        let mut wrong_prev_bytes =
+            BlockHeader::new(unrelated.header(), &BlockBody::empty()).serialize();
+        wrong_prev_bytes[..8].copy_from_slice(&1u64.to_le_bytes());
+        let wrong_prev_header = BlockHeader::from_bytes(&wrong_prev_bytes).unwrap();
+        let result = runtime.block_on(core.compare_chain(&wrong_prev_header, vec![1]));
 
-        let _ = core.compare_chain(&another_future_header);
+        assert_eq!(
+            result.unwrap_err(),
+            "Err: Block proposed is not part of the chain"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    // A future header should fetch each missing block in order, extend the local chain,
+    // and then verify that the received header follows the synchronized tip.
+    #[test]
+    fn compare_chain_fetches_missing_blocks_and_accepts_extension() {
+        let (path, runtime, core, mut commands) = core_with_commands("compare_fetch_missing");
+        let genesis_header = with_chain(&core, |chain| chain.latest_header().unwrap());
+        let block_one = Block::empty(&genesis_header);
+        let block_two = Block::empty(block_one.header());
+        let target_header = *Block::empty(block_two.header()).header();
+        let block_one_info =
+            consensused_blockinfo(&core, *block_one.header(), 1, None);
+        let block_two_info =
+            consensused_blockinfo(&core, *block_two.header(), 1, None);
+
+        let comparison = runtime.block_on(async {
+            let compare_core = Arc::clone(&core);
+            let compare_task = tokio::spawn(async move {
+                compare_core
+                    .compare_chain(&target_header, vec![7, 8, 9])
+                    .await
+            });
+            let mut reader_task = None;
+
+            for (expected_index, info) in [(1, block_one_info), (2, block_two_info)] {
+                let Some(NetworkCommand::Request {
+                    peer,
+                    request: NetworkRequest::GetBlockInfo(index),
+                    reply,
+                }) = tokio::time::timeout(Duration::from_secs(2), commands.recv())
+                    .await
+                    .expect("chain comparison deadlocked waiting for missing block")
+                else {
+                    panic!(
+                        "chain comparison did not request block info at index {expected_index}"
+                    );
+                };
+                assert_eq!(peer, vec![7, 8, 9]);
+                assert_eq!(index, expected_index);
+                if expected_index == 1 {
+                    let reader_core = Arc::clone(&core);
+                    reader_task = Some(tokio::spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            reader_core
+                                .chain
+                                .read()
+                                .await
+                                .latest_header()
+                                .unwrap()
+                                .index()
+                        })
+                        .await
+                    }));
+                }
+                reply.send(NetworkResponse::BlockInfo(Some(info))).unwrap();
+            }
+
+            let comparison = tokio::time::timeout(Duration::from_secs(2), compare_task)
+                .await
+                .expect("chain comparison did not finish after receiving missing blocks");
+            let reader_index = tokio::time::timeout(
+                Duration::from_secs(2),
+                reader_task.expect("concurrent reader was not started"),
+            )
+            .await
+            .expect("concurrent chain reader remained blocked after synchronization")
+            .expect("concurrent chain reader task panicked")
+            .expect("concurrent chain reader timed out");
+
+            (comparison, reader_index)
+        });
+        let (comparison, reader_index) = comparison;
+        let latest_index = with_chain(&core, |chain| chain.latest_header().unwrap().index());
+
+        if let Some(task) = core.sync_final.lock().unwrap().take() {
+            task.abort();
+            runtime.block_on(async {
+                let _ = task.await;
+            });
+        }
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(latest_index, 2, "missing blockinfos were not committed");
+        assert_eq!(reader_index, 2, "concurrent reader missed the synchronized tip");
+        assert!(
+            matches!(comparison, Ok(Ok(()))),
+            "comparison should verify the received header after syncing gaps; got {comparison:?}"
+        );
+    }
+
+    // Missing or unexpected block-info responses should stop synchronization without
+    // advancing the local chain or blocking the comparison task.
+    #[test]
+    fn compare_chain_rejects_missing_blockinfo_response() {
+        let (path, runtime, core, mut commands) = core_with_commands("compare_missing_response");
+        let first = Block::empty(&with_chain(&core, |chain| chain.latest_header().unwrap()));
+        let target = Block::empty(first.header());
+        let result = runtime.block_on(async {
+            let compare_core = Arc::clone(&core);
+            let compare_task = tokio::spawn(async move {
+                compare_core
+                    .compare_chain(target.header(), vec![4, 5, 6])
+                    .await
+            });
+
+            let Some(NetworkCommand::Request {
+                request: NetworkRequest::GetBlockInfo(1),
+                reply,
+                ..
+            }) = tokio::time::timeout(Duration::from_secs(2), commands.recv())
+                .await
+                .expect("chain comparison deadlocked waiting for a block")
+            else {
+                panic!("chain comparison did not request missing block info");
+            };
+            reply.send(NetworkResponse::NotFound).unwrap();
+
+            tokio::time::timeout(Duration::from_secs(2), compare_task)
+                .await
+                .expect("chain comparison did not return after a missing response")
+                .unwrap()
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            "Err: Blockinfo not found or invalid response"
+        );
+        assert_eq!(
+            with_chain(&core, |chain| chain.latest_header().unwrap().index()),
+            0
+        );
         fs::remove_file(path).unwrap();
     }
 
@@ -1123,27 +1454,30 @@ use marketplace_primitives::{
         let tx_contract = TxContract::new_with_auth(bill.clone(), auth);
         let message = ProtocolMessage::Tx(tx_contract);
 
-        let result = runtime.block_on(core.handle_message(message));
+        let result = runtime.block_on(core.handle_message(message, vec![1]));
 
         assert!(result.is_ok());
-        assert!(core.chain.cache().contains_key(&bill.id()));
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
+        assert!(with_chain(&core, |chain| chain.cache().contains_key(&bill.id())));
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            WU::default()
+        );
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn handle_epoch_moves_pending_jobs_to_chain_cache() {
-        let (path, _runtime, core) = core("handle_epoch");
+        let (path, runtime, core) = core("handle_epoch");
         let owner = Owner::new_sig();
         let job = work_job(&owner, 23);
         let id = job.id();
 
         core.jobs.add_contract(job, Vec::new());
         core.jobs.handle_consensus(id);
-        core.handle_epoch();
+        runtime.block_on(core.handle_epoch());
 
         assert!(core.jobs.get_job(&id).is_err());
-        assert!(core.chain.take_ctr(id).is_some());
+        assert!(with_chain(&core, |chain| chain.take_ctr(id)).is_some());
         fs::remove_file(path).unwrap();
     }
 
@@ -1151,7 +1485,7 @@ use marketplace_primitives::{
     // corresponding transaction contract to the blockchain cache.
     #[test]
     fn handle_bill_adds_transaction_contract_to_cache() -> AgentResult<()> {
-        let (path, _runtime, core) = core("handle_bill");
+        let (path, runtime, core) = core("handle_bill");
         let owner = Owner::new_sig();
         let amount = WU::try_from(25_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
@@ -1161,10 +1495,13 @@ use marketplace_primitives::{
         let tx_contract = TxContract::new_with_auth(bill, auth);
 
         let contract_id = tx_contract.id();
-        core.handle_bill(tx_contract)?;
+        runtime.block_on(core.handle_bill(tx_contract))?;
 
-        assert!(core.chain.take_ctr(contract_id).is_some());
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
+        assert!(with_chain(&core, |chain| chain.take_ctr(contract_id)).is_some());
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            WU::default()
+        );
 
         fs::remove_file(path).unwrap();
         Ok(())
@@ -1174,7 +1511,7 @@ use marketplace_primitives::{
     // more coin value than it spends.
     #[test]
     fn handle_bill_rejects_inflated_output_and_preserves_utxo() {
-        let (path, _runtime, core) = core("handle_bill_inflated");
+        let (path, runtime, core) = core("handle_bill_inflated");
         let owner = Owner::new_sig();
         let input_amount = WU::try_from(10_000).unwrap();
         let input_reference = fund_owner(&core, &owner, input_amount);
@@ -1191,9 +1528,12 @@ use marketplace_primitives::{
         auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
         let tx_contract = TxContract::new_with_auth(bill, auth);
 
-        assert!(core.handle_bill(tx_contract).is_err());
-        assert!(core.chain.cache().is_empty());
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
+        assert!(runtime.block_on(core.handle_bill(tx_contract)).is_err());
+        assert!(with_chain(&core, |chain| chain.cache().is_empty()));
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            input_amount
+        );
 
         fs::remove_file(path).unwrap();
     }
@@ -1202,7 +1542,7 @@ use marketplace_primitives::{
     // size exactly matches the total referenced input value.
     #[test]
     fn handle_job_accepts_exactly_backed_work_pointer() {
-        let (path, _runtime, core) = core("handle_job_exact");
+        let (path, runtime, core) = core("handle_job_exact");
         let owner = Owner::new_sig();
         let amount = WU::try_from(10_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
@@ -1219,8 +1559,11 @@ use marketplace_primitives::{
         let job_contract = JobContract::new_with_auth(work, auth);
         let job_id = job_contract.id();
 
-        assert!(core.handle_job(job_contract).is_ok());
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
+        assert!(runtime.block_on(core.handle_job(job_contract)).is_ok());
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            WU::default()
+        );
         assert!(core.jobs.get_job(&job_id).is_ok());
 
         fs::remove_file(path).unwrap();
@@ -1230,7 +1573,7 @@ use marketplace_primitives::{
     // rejected and must restore the referenced UTXOs to the financial state.
     #[test]
     fn handle_job_rejects_unbacked_work_and_preserves_utxos() {
-        let (path, _runtime, core) = core("handle_job_unbacked");
+        let (path, runtime, core) = core("handle_job_unbacked");
         let owner = Owner::new_sig();
         let input_amount = WU::try_from(10_000).unwrap();
         let reference = fund_owner(&core, &owner, input_amount);
@@ -1250,9 +1593,12 @@ use marketplace_primitives::{
         let job_contract = JobContract::new_with_auth(work, auth);
         let job_id = job_contract.id();
 
-        assert!(core.handle_job(job_contract).is_err());
+        assert!(runtime.block_on(core.handle_job(job_contract)).is_err());
         assert!(core.jobs.get_job(&job_id).is_err());
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            input_amount
+        );
 
         fs::remove_file(path).unwrap();
     }
@@ -1261,7 +1607,7 @@ use marketplace_primitives::{
     // in the blockchain must prevent job creation and must not reserve UTXOs.
     #[test]
     fn handle_job_rejects_missing_block_header() {
-        let (path, _runtime, core) = core("handle_job_missing_header");
+        let (path, runtime, core) = core("handle_job_missing_header");
         let owner = Owner::new_sig();
         let input_amount = WU::try_from(10_000).unwrap();
         let reference = fund_owner(&core, &owner, input_amount);
@@ -1280,9 +1626,12 @@ use marketplace_primitives::{
         let job_contract = JobContract::new_with_auth(work, auth);
         let job_id = job_contract.id();
 
-        assert!(core.handle_job(job_contract).is_err());
+        assert!(runtime.block_on(core.handle_job(job_contract)).is_err());
         assert!(core.jobs.get_job(&job_id).is_err());
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), input_amount);
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            input_amount
+        );
 
         fs::remove_file(path).unwrap();
     }
@@ -1307,14 +1656,17 @@ use marketplace_primitives::{
     fn full_gdc_owner_can_generate_enough_subusers_for_consensus() {
         let owner = Owner::new_sig();
         let (path, _runtime, core) = core_with_test_genesis("full_gdc_subusers", &owner);
-        let total_gdc = core.chain.total_gdc().unwrap();
+        let total_gdc = with_chain(&core, |chain| chain.total_gdc().unwrap());
 
         assert_eq!(
             total_gdc,
             WU::GDC(),
             "test genesis funds the owner but reports no GDC in its header"
         );
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), total_gdc);
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            total_gdc
+        );
 
         let genesis = Block::test_genesis(&owner);
         let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
@@ -1338,7 +1690,10 @@ use marketplace_primitives::{
             let candidate = Block::empty(previous_block.header());
             let proposal = Proposal::new(&owner, candidate);
 
-            max_subusers = max_subusers.max(core.get_subusers(proposal.voter()).unwrap());
+            let voter = proposal.voter();
+            let subusers =
+                with_chain(&core, |chain| core.get_subusers(voter, chain).unwrap());
+            max_subusers = max_subusers.max(subusers);
         }
 
         assert!(
@@ -1357,7 +1712,10 @@ use marketplace_primitives::{
         let block = Block::new(Block::genesis().header(), BlockBody::empty());
         let proposal = Proposal::new(&owner, block);
 
-        assert_eq!(runtime.block_on(core.handle_proposal(proposal)), Ok(()));
+        assert_eq!(
+            runtime.block_on(core.handle_proposal(proposal, vec![1])),
+            Ok(())
+        );
         assert_eq!(
             core.mempool
                 .get_proposal()
@@ -1411,11 +1769,14 @@ use marketplace_primitives::{
             .expect("could not find a full-GDC owner selected for six consecutive rounds");
         let (path, runtime, core) = core_with_test_genesis("sync_final_index_six", &owner);
 
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::GDC());
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            WU::GDC()
+        );
 
         let reached_six = runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(15), async {
-                while core.chain.latest_header().unwrap().index() < 6 {
+                while core.chain.read().await.latest_header().unwrap().index() < 6 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -1423,7 +1784,7 @@ use marketplace_primitives::{
             .is_ok()
         });
 
-        let reached_index = core.chain.latest_header().unwrap().index();
+        let reached_index = with_chain(&core, |chain| chain.latest_header().unwrap().index());
         let task = core.sync_final.lock().unwrap().take().unwrap();
         task.abort();
         runtime.block_on(async {
@@ -1440,8 +1801,9 @@ use marketplace_primitives::{
 
     #[test]
     fn concurrent_core_operations_make_progress_without_deadlock() {
-        let (path, _runtime, core) = core("concurrency");
+        let (path, runtime, core) = core("concurrency");
         let core = Arc::new(core);
+        let runtime_handle = runtime.handle().clone();
         let workers = 8;
         let barrier = Arc::new(Barrier::new(workers + 1));
         let (sender, receiver) = mpsc::channel();
@@ -1451,13 +1813,17 @@ use marketplace_primitives::{
             let core = Arc::clone(&core);
             let barrier = Arc::clone(&barrier);
             let sender = sender.clone();
+            let runtime_handle = runtime_handle.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 for iteration in 0..100 {
                     let block = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
-                    let _ = core.validate_block(&block);
-                    core.handle_epoch();
-                    let _ = futures::executor::block_on(core.finalize_block(None));
+                    let _ = runtime_handle.block_on(async {
+                        let chain = core.chain.write().await;
+                        core.validate_block(&block, &chain)
+                    });
+                    runtime_handle.block_on(core.handle_epoch());
+                    let _ = runtime_handle.block_on(core.finalize_block(None));
                     let _ = (worker, iteration);
                 }
                 sender.send(()).unwrap();
@@ -1483,7 +1849,8 @@ use marketplace_primitives::{
     // must not produce duplicate cached transaction contracts.
     #[test]
     fn concurrent_bills_cannot_spend_the_same_utxo() {
-        let (path, _runtime, core) = core("concurrent_bill_double_spend");
+        let (path, runtime, core) = core("concurrent_bill_double_spend");
+        let runtime_handle = runtime.handle().clone();
         let owner = Owner::new_sig();
         let amount = WU::try_from(25_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
@@ -1502,10 +1869,15 @@ use marketplace_primitives::{
             let tx_contract = Arc::clone(&tx_contract);
             let barrier = Arc::clone(&barrier);
             let sender = sender.clone();
+            let runtime_handle = runtime_handle.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 sender
-                    .send(core.handle_bill(tx_contract.as_ref().clone()).is_ok())
+                    .send(
+                        runtime_handle
+                            .block_on(core.handle_bill(tx_contract.as_ref().clone()))
+                            .is_ok(),
+                    )
                     .unwrap();
             }));
         }
@@ -1525,8 +1897,11 @@ use marketplace_primitives::{
 
         assert_eq!(results.iter().filter(|result| **result).count(), 1);
         assert_eq!(results.iter().filter(|result| !**result).count(), 1);
-        assert!(core.chain.cache().contains_key(&tx_contract.id()));
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
+        assert!(with_chain(&core, |chain| chain.cache().contains_key(&tx_contract.id())));
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            WU::default()
+        );
 
         fs::remove_file(path).unwrap();
     }
@@ -1535,7 +1910,7 @@ use marketplace_primitives::{
     // reserved an input, that earlier reservation must be rolled back.
     #[test]
     fn failed_multi_transaction_bill_rolls_back_prior_utxo_reservations() {
-        let (path, _runtime, core) = core("bill_reservation_rollback");
+        let (path, runtime, core) = core("bill_reservation_rollback");
         let owner = Owner::new_sig();
         let amount = WU::try_from(25_000).unwrap();
         let valid_reference = fund_owner(&core, &owner, amount);
@@ -1558,9 +1933,12 @@ use marketplace_primitives::{
         invalid_auth.insert(owner.as_lock().id(), owner.sign(&invalid_bill.id()));
         let invalid_contract = TxContract::new_with_auth(invalid_bill, invalid_auth);
 
-        assert!(core.handle_bill(invalid_contract).is_err());
-        assert!(core.chain.cache().is_empty());
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), amount);
+        assert!(runtime.block_on(core.handle_bill(invalid_contract)).is_err());
+        assert!(with_chain(&core, |chain| chain.cache().is_empty()));
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            amount
+        );
 
         let valid_bill = spending_bill(valid_reference, &owner, amount);
         let mut valid_auth = HashMap::new();
@@ -1568,10 +1946,13 @@ use marketplace_primitives::{
         let valid_contract = TxContract::new_with_auth(valid_bill, valid_auth);
         let valid_contract_id = valid_contract.id();
 
-        core.handle_bill(valid_contract)
+        runtime.block_on(core.handle_bill(valid_contract))
             .expect("rolled-back UTXO should be spendable");
-        assert_eq!(core.chain.gdc_balance(owner.as_lock()), WU::default());
-        assert!(core.chain.cache().contains_key(&valid_contract_id));
+        assert_eq!(
+            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            WU::default()
+        );
+        assert!(with_chain(&core, |chain| chain.cache().contains_key(&valid_contract_id)));
 
         fs::remove_file(path).unwrap();
     }

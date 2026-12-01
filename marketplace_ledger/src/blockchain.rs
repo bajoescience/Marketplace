@@ -4,7 +4,7 @@ use marketplace_helpers::{
 };
 
 use marketplace_primitives::{
-    par_exec::{Contract, JobContract, Tx, TxContract, TxOpt, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader, blockinfo::BlockInfo},
+    Verify, par_exec::{Contract, JobContract, Tx, TxContract, TxOpt, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader, blockinfo::BlockInfo},
 };
 
 use std::{
@@ -31,7 +31,7 @@ const METADATA: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata");
 
 use marketplace_wallet::{Lock};
 
-use crate::{Balances, State};
+use crate::{Balances, Jobs, State};
 
 // # Blockchain
 // Store list of `Blocks`
@@ -463,6 +463,19 @@ impl<B: Balances> Blockchain<B> {
         self.latest_header().unwrap().index() + 1
     }
 
+    /// Check if a block continues the chain
+    pub fn is_next(&self, header: &BlockHeader) -> AgentResult<()> {
+        let latest_header = self.latest_header().unwrap();
+
+        if header.prev() != latest_header.id() {
+            Err(format!(
+                "Err: Block proposed is not part of the chain"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Confirm block exists in database
     pub fn is_block(&self, header: &BlockHeader) -> StdResult<bool> {
         let indexes;
@@ -819,6 +832,68 @@ mod tests {
             reopened.gdc_balance(recipient.as_lock()),
             recipient_amount
         );
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // Sequential writes must retain their indices and parent links after reopening the database.
+    #[test]
+    fn sequential_block_writes_remain_consistent_after_reopen() -> StdResult<()> {
+        let path = test_db("sequential_persistence");
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let mut previous_header = chain.latest_header()?;
+        let mut expected_ids = Vec::new();
+
+        for _ in 1..=3 {
+            let block = Block::empty(&previous_header);
+            expected_ids.push(block.id());
+            previous_header = *block.header();
+            chain.publish_blockinfo(blockinfo(block))?;
+        }
+
+        assert_eq!(chain.len(), 4);
+        drop(chain);
+
+        let reopened = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        assert_eq!(reopened.len(), 4);
+        let mut previous_id = Block::genesis().id();
+
+        for (index, expected_id) in (1u64..=3).zip(expected_ids) {
+            let info = reopened
+                .get_blockinfo_by_index(index)?
+                .expect("sequential block info should exist after reopening");
+            let block = info
+                .block()
+                .expect("persisted block info should contain a block");
+
+            assert_eq!(block.index(), index);
+            assert_eq!(block.id(), expected_id);
+            assert_eq!(block.header().prev(), previous_id);
+            previous_id = block.id();
+        }
+
+        let latest = reopened.latest_header()?;
+        assert_eq!(latest.index(), 3);
+        assert_eq!(latest.id(), previous_id);
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // A block extending a different parent must be rejected without changing the persisted tip.
+    #[test]
+    fn publishing_a_fork_does_not_change_the_chain_tip() -> StdResult<()> {
+        let path = test_db("fork_write");
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let alternate_parent = Block::test_genesis(&Owner::new_sig());
+        let fork = Block::empty(alternate_parent.header());
+        let original_tip = chain.latest_header()?.id();
+
+        assert!(chain.publish_blockinfo(blockinfo(fork)).is_err());
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain.latest_header()?.id(), original_tip);
+        assert!(chain.get_blockinfo_by_index(1)?.is_none());
 
         fs::remove_file(path)?;
         Ok(())

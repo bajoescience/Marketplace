@@ -20,7 +20,7 @@ impl NetworkHandle {
     }
 
     // Request from peer and wait for a response
-    pub async fn request(&self, peer: PeerId, req: NetworkRequest) -> 
+    pub async fn request(&self, peer: Vec<u8>, req: NetworkRequest) -> 
         AgentResult<NetworkResponse> 
     {
         // Channel to send and receive request
@@ -29,7 +29,7 @@ impl NetworkHandle {
         // Send request
         self.outbound
             .send(
-                NetworkCommand::Request { peer: peer.to_bytes(), request: req, reply: reply_tx }
+                NetworkCommand::Request { peer, request: req, reply: reply_tx }
             ).await.map_err(|err| err.to_string())?;
 
         // Wait for response
@@ -80,11 +80,12 @@ mod tests {
     #[tokio::test]
     async fn request_returns_its_response() {
         let (handle, _core_inbound, mut network_channels) = channels(1);
-        let peer = PeerId::random();
+        let peer = PeerId::random().to_bytes();
+        let peer_clone = peer.clone();
 
         let request_task = tokio::spawn(async move {
             handle
-                .request(peer, NetworkRequest::GetBlockInfo(3))
+                .request(peer_clone, NetworkRequest::GetBlockInfo(3))
                 .await
         });
 
@@ -94,7 +95,7 @@ mod tests {
                 request: NetworkRequest::GetBlockInfo(3),
                 reply,
             }) => {
-                assert_eq!(encoded_peer, peer.to_bytes());
+                assert_eq!(encoded_peer, peer);
                 reply.send(NetworkResponse::NotFound).unwrap();
             }
             _ => panic!("expected GetBlockInfo request command"),
@@ -113,7 +114,7 @@ mod tests {
         drop(network_channels);
 
         let result = handle
-            .request(PeerId::random(), NetworkRequest::GetBlockInfo(3))
+            .request(PeerId::random().to_bytes(), NetworkRequest::GetBlockInfo(3))
             .await;
 
         assert!(result.is_err());
