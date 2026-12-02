@@ -4,7 +4,7 @@ use marketplace_helpers::{
 };
 
 use marketplace_primitives::{
-    Verify, par_exec::{Contract, JobContract, Tx, TxContract, TxOpt, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader, blockinfo::BlockInfo},
+    Verify, par_exec::{Contract, JobContract, Tx, TxContract, TxOpt, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader, blockinfo::BlockInfo, voter::Voter},
 };
 
 use std::{
@@ -29,7 +29,7 @@ const INDEXES: TableDefinition<Epoch, &[u8]> = TableDefinition::new("indexes");
 /// total goldcoin in chain ("gdc": [u8; 16])
 const METADATA: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata");
 
-use marketplace_wallet::{Lock};
+use marketplace_wallet::{Lock, voting};
 
 use crate::{Balances, Jobs, State};
 
@@ -535,6 +535,20 @@ impl<B: Balances> Blockchain<B> {
     }
 }
 
+// Voters
+impl<B: Balances> Blockchain<B> {
+    /// Get subusers using VRF ouptput
+    pub fn get_subusers(&self, voter: &impl Voter) -> AgentResult<u64> {
+        // User gdc balance
+        let user_amount = self.gdc_balance(voter.owner());
+
+        let total_currency = self.total_gdc()
+            .expect("Error: Could not fetch total goldcoin data from blockchain");
+
+        voting::subusers_count(voter.get_vrf_opt()?, user_amount, total_currency)
+    }
+}
+
 // Setter methods
 impl<B: Balances> Blockchain<B> {
     // Add to file
@@ -568,13 +582,144 @@ impl<B: Balances> Blockchain<B> {
         Ok(())
     }
 
+    /// Validate block, and ensure every contract is valid, and can be gotten from state
+    pub fn validate_block(&self, block: &Block, jobs: &Jobs) -> AgentResult<()> {
+        if self.len() != block.index() {
+            return Err(format!("Error: Block index is not the next in chain"));
+        }
+
+        for ctr in block.iter() {
+            // Verify contract
+            ctr.verify()?;
+
+            // If contract exists in cache, the contract
+            // is already valid with respect to utxo state.
+            // Move on!
+            let None = self.cache().get(&ctr.id()) else {
+                continue;
+            };
+
+            // If contract is a Job Contract, check if it exists in
+            // jobs list.
+            // If it exists, then add the complete job contract to chain cache, and remove
+            // job from joblist
+            if let Contract::JOB(jobctr) = ctr {
+                let Some(_) = jobs.take_job(&jobctr.id()) else {
+                    self.add_ctrs(vec![ctr.clone()]);
+                    continue;
+                };
+            }
+
+            // Given that contract has not been found in any local storage
+            // we can now add the contract to chain cache after removing it's
+            // spent utxo from utxo state
+            match ctr {
+                Contract::JOB(jobctr) => {
+                    // block referenced by workptr should exist
+                    if !self.is_block(&jobctr.blk_hdr()).unwrap() {
+                        return Err(format!(
+                            "Error: Block {} does not exist in Blockchain",
+                            functions::from_bytes(&jobctr.blk_hdr().id())
+                        ));
+                    };
+
+                    // If error removing spent utxos, return Err
+                    let _ = self.get_workptr_utxos(jobctr)?;
+                }
+                Contract::TX(txctr) => {
+                    let _ = self.get_bill_utxos(txctr)?;
+                }
+            }
+
+            // Add ctr to cache after removing utxos
+            // from state
+            self.add_ctrs(vec![ctr.clone()]);
+        }
+
+        Ok(())
+    }    
+
+    /// Validate a blockinfo
+    fn validate_blockinfo(&self, blockinfo: &BlockInfo, jobs: &Jobs) -> AgentResult<()> {
+        let latest_header = self.latest_header().unwrap();
+
+        // Verify validators
+        for validator in blockinfo.validators().members() {
+            let validated = &validator.validated;
+
+            // Verify owner of validated
+            validated.verify()?;
+
+            let voter = validated.voter();
+
+            // Verify subusers in validated
+            if self.get_subusers(voter)? < 1 {
+                return Err(format!(
+                    "Err: Invalid Validator subusers"
+                ))
+            };
+        }
+
+        // The validators in a blockinfo must reach consensus on a block
+        let consensus_header = blockinfo
+            .header()
+            .ok_or("Error: Blockinfo validators not in consensus")?;
+
+        // Ensure header references latest block in chain
+        if consensus_header.prev() != latest_header.id() {
+            return Err(format!(
+                "Error: BlockInfo does not extend Blockchain"
+            ))
+        }
+
+        // Verify proposal
+        let block_id = match blockinfo.proposal() {
+            Some(proposal) => {
+                // Verify owner of proposal
+                proposal.verify()?;
+
+                let voter = proposal.voter();
+
+                // Validate proposer in proposal
+                if self.get_subusers(voter)? < 1 {
+                    return Err(format!(
+                        "Err: Invalid Proposer subusers"
+                    ))
+                }
+
+                // Validate block
+                self.validate_block(proposal.block(), jobs)?;
+
+                // Block_id
+                proposal.block().id()
+            }, 
+            None => {
+                // If no proposal, expect an empty block to be the header
+                let prev_header = self.latest_header().unwrap();
+
+                Block::empty(&prev_header).id()
+            }
+        };
+        
+        if block_id != consensus_header.id() {
+            return Err(format!(
+                "Error: Available Block does not match validator consensus"
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Add a new block to the Blockchain
     /// A new BlockHeader instance is created and stored
     /// in memory by the Blockchain
     ///
     /// This method takes a Block from the mempool and
     /// adds it to the chain
-    pub fn publish_blockinfo(&self, blockinfo: BlockInfo) -> AgentResult<()> {
+    pub fn publish_blockinfo(&self, blockinfo: BlockInfo, jobs: &Jobs) -> AgentResult<()> {
+        // Validate blockinfo
+        self.validate_blockinfo(&blockinfo, jobs)?;
+
         if let Some(block) = blockinfo.block() {
             // Use block contracts to validate the state
             self.update_state_with_block(block)?;

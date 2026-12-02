@@ -45,7 +45,7 @@ use marketplace_primitives::{
         Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::{Voter, validator::ValidatedWR},
     },
 };
-use marketplace_wallet::{voting, Key, Owner};
+use marketplace_wallet::{Key, Owner};
 use marketplace_worker::Worker;
 use tokio::{sync::{RwLock, RwLockReadGuard, RwLockWriteGuard}, task::JoinHandle, time};
 
@@ -280,12 +280,10 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 
         // Get jobctr from Jobs cache
         let job_id = result.work_id();
-        let can_consensus;
-        let is_consensus;
 
         // Update job
         // this is put in a new scope due to borrowing rules!
-        {
+        let (can_consensus, is_consensus) = {
             let mut ref_job = self.jobs.get_mut_job(&job_id)?;
             let (job, _) = ref_job.value_mut();
 
@@ -294,9 +292,8 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             job.add_result(result)?;
             job.add_auth(result_owner, key);
 
-            can_consensus = job.can_consensus();
-            is_consensus = job.is_consensus();
-        }
+            (job.can_consensus(), job.is_consensus())
+        };
 
         // If job contract has reached consensus, handle consensus
         if is_consensus {
@@ -373,8 +370,9 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 
         // Subusers must be greater than 0
         let subusers = {
-            let chain = self.read_from_chain().await;
-            self.get_subusers(voter, &chain)?
+            self.read_from_chain()
+            .await
+            .get_subusers(voter)?
         };
 
         if subusers > 0 {
@@ -392,8 +390,9 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             // contracts exists in chain cache, if not the contract updates state,
             // and is added to cache
             {
-                let chain = self.read_from_chain().await;
-                self.validate_block(proposal.block(), &chain)?;   
+                self.read_from_chain()
+                    .await
+                    .validate_block(proposal.block(), &self.jobs)?;   
             }
 
             // Add proposal to mempool and update subusers
@@ -416,8 +415,9 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // Ensure subusers match validated count
         // Subusers must be greater than 0
         let subusers = {
-            let chain = self.read_from_chain().await;
-            self.get_subusers(voter, &chain)?
+            self.read_from_chain()
+            .await
+            .get_subusers(voter)?
         };
 
         if subusers > 0 {
@@ -471,11 +471,8 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
                         ));
                     };
 
-                    // Validate block info
-                    self.validate_blockinfo(&blockinfo, &chain)?;
-
                     // Add blockinfo to chain
-                    chain.publish_blockinfo(blockinfo)?;
+                    chain.publish_blockinfo(blockinfo, &self.jobs)?;
                 }
 
                 // Reset sync finalization task
@@ -491,135 +488,6 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
                 self.read_from_chain().await.is_next(header)
             },
         }
-    }
-
-    /// Validate a blockinfo
-    fn validate_blockinfo(&self, blockinfo: &BlockInfo, chain: &Blockchain<B>) -> AgentResult<()> {
-        let latest_header = chain.latest_header().unwrap();
-
-        // Verify validators
-        for validator in blockinfo.validators().members() {
-            let validated = &validator.validated;
-
-            // Verify owner of validated
-            validated.verify()?;
-
-            let voter = validated.voter();
-
-            // Verify subusers in validated
-            if self.get_subusers(voter, chain)? < 1 {
-                return Err(format!(
-                    "Err: Invalid Validator subusers"
-                ))
-            };
-        }
-
-        // The validators in a blockinfo must reach consensus on a block
-        let consensus_header = blockinfo
-            .header()
-            .ok_or("Error: Blockinfo validators not in consensus")?;
-
-        // Ensure header references latest block in chain
-        if consensus_header.prev() != latest_header.id() {
-            return Err(format!(
-                "Error: BlockInfo does not extend Blockchain"
-            ))
-        }
-
-        // Verify proposal
-        let block_id = match blockinfo.proposal() {
-            Some(proposal) => {
-                // Verify owner of proposal
-                proposal.verify()?;
-
-                let voter = proposal.voter();
-
-                // Validate proposer in proposal
-                if self.get_subusers(voter, chain)? < 1 {
-                    return Err(format!(
-                        "Err: Invalid Proposer subusers"
-                    ))
-                }
-
-                // Validate block
-                self.validate_block(proposal.block(), chain)?;
-
-                // Block_id
-                proposal.block().id()
-            }, 
-            None => {
-                // If no proposal, expect an empty block to be the header
-                let prev_header = chain.latest_header().unwrap();
-
-                Block::empty(&prev_header).id()
-            }
-        };
-        
-        if block_id != consensus_header.id() {
-            return Err(format!(
-                "Error: Available Block does not match validator consensus"
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// Validate block, and ensure every contract is valid, and can be gotten from state
-    fn validate_block(&self, block: &Block, chain: &Blockchain<B>) -> AgentResult<()>
-    {
-        if chain.len() != block.index() {
-            return Err(format!("Error: Block index is not the next in chain"));
-        }
-
-        for ctr in block.iter() {
-            // Verify contract
-            ctr.verify()?;
-
-            // If contract exists in cache, the contract
-            // is already valid with respect to utxo state.
-            // Move on!
-            let None = chain.cache().get(&ctr.id()) else {
-                continue;
-            };
-
-            // If contract is a Job Contract, check if it exists in
-            // jobs list.
-            // If it exists, then add the complete job contract to chain cache, and remove
-            // job from joblist
-            if let Contract::JOB(jobctr) = ctr {
-                let Some(_) = self.jobs.take_job(&jobctr.id()) else {
-                    chain.add_ctrs(vec![ctr.clone()]);
-                    continue;
-                };
-            }
-
-            // Given that contract has not been found in any local storage
-            // we can now add the contract to chain cache after removing it's
-            // spent utxo from utxo state
-            match ctr {
-                Contract::JOB(jobctr) => {
-                    // block referenced by workptr should exist
-                    if !chain.is_block(&jobctr.blk_hdr()).unwrap() {
-                        return Err(format!(
-                            "Error: Block {} does not exist in Blockchain",
-                            functions::from_bytes(&jobctr.blk_hdr().id())
-                        ));
-                    };
-
-                    // If error removing spent utxos, return Err
-                    let _ = chain.get_workptr_utxos(jobctr)?;
-                }
-                Contract::TX(txctr) => {
-                    let _ = chain.get_bill_utxos(txctr)?;
-                }
-            }
-
-            // Add ctr to cache after removing utxos
-            // from state
-            chain.add_ctrs(vec![ctr.clone()]);
-        }
-
-        Ok(())
     }
 
     /// Try to generate a new `Block` form a list of finalized `Contracts`
@@ -640,8 +508,9 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // If subusers is greater than 0, node has been chosen to propose
         // block
         let subusers = {
-            let chain = self.read_from_chain().await;
-            self.get_subusers(voter, &chain).ok()?
+            self.read_from_chain()
+                .await
+                .get_subusers(voter).ok()?
         };
 
         if subusers > 0 {
@@ -683,8 +552,9 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // Get Subusers
         // User total currency
         let subusers = {
-            let chain = self.read_from_chain().await;
-            self.get_subusers(voter, &chain).ok()?
+            self.read_from_chain()
+                .await
+                .get_subusers(voter).ok()?
         };
 
         // Get subusers using VRF output from validator
@@ -699,17 +569,6 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         } else {
             None
         }
-    }
-
-    /// Get subusers using VRF ouptput
-    fn get_subusers(&self, voter: &impl Voter, chain: &Blockchain<B>) -> AgentResult<u64> {
-        // User gdc balance
-        let user_amount = chain.gdc_balance(voter.owner());
-
-        let total_currency = chain.total_gdc()
-            .expect("Error: Could not fetch total goldcoin data from blockchain");
-
-        voting::subusers_count(voter.get_vrf_opt()?, user_amount, total_currency)
     }
 }
 
@@ -798,8 +657,7 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
             {
                 let chain = self.write_to_chain().await;
 
-                self.validate_blockinfo(&blockinfo, &chain).unwrap();
-                chain.publish_blockinfo(blockinfo).unwrap();
+                chain.publish_blockinfo(blockinfo, &self.jobs).unwrap();
             }
 
             // Clear mempool to start handle_sync again
@@ -955,7 +813,7 @@ mod tests {
         let (path, runtime, core, mut commands) = core_with_commands("request_genesis_info");
         let next_block = with_chain(&core, |chain| Block::empty(&chain.latest_header().unwrap()));
         let info = consensused_blockinfo(&core, *next_block.header(), 1, None);
-        with_chain_write(&core, |chain| chain.publish_blockinfo(info)).unwrap();
+        with_chain_write(&core, |chain| chain.publish_blockinfo(info, &core.jobs)).unwrap();
         runtime
             .block_on(core.handle_request(NetworkRequest::GetBlockInfo(1), "stored".into()))
             .unwrap();
@@ -1692,7 +1550,7 @@ mod tests {
 
             let voter = proposal.voter();
             let subusers =
-                with_chain(&core, |chain| core.get_subusers(voter, chain).unwrap());
+                with_chain(&core, |chain| chain.get_subusers(voter).unwrap());
             max_subusers = max_subusers.max(subusers);
         }
 
