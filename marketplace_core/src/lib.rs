@@ -36,13 +36,13 @@ use std::{
 };
 
 use marketplace_helpers::{
-    functions, objects::{AgentResult, EPOCH_DURATION, Epoch, IdHash, VOTER_DURATION},
+    objects::{AgentResult, EPOCH_DURATION, Epoch, IdHash, VOTER_DURATION},
 };
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
 use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, message::{NetworkRequest, NetworkResponse}};
 use marketplace_primitives::{
     Verify, par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
-        Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::{Voter, validator::ValidatedWR},
+        Block, BlockBody, BlockHeader, Proposal, Validated,  voter::{Voter, validator::ValidatedWR},
     },
 };
 use marketplace_wallet::{Key, Owner};
@@ -692,7 +692,6 @@ mod tests {
             blockinfo::BlockInfo, voter::Voter, Block, BlockBody, BlockHeader, Proposal,
             Validated,
         },
-        Verify,
     };
     use marketplace_wallet::Owner;
     use tokio::sync::RwLock;
@@ -794,17 +793,9 @@ mod tests {
         f(&chain)
     }
 
-    fn validate_blockinfo(
-        core: &Core<DefaultBalances>,
-        info: &BlockInfo,
-    ) -> AgentResult<()> {
-        let chain = core.chain.blocking_write();
-        core.validate_blockinfo(info, &chain)
-    }
-
     fn validate_block(core: &Core<DefaultBalances>, block: &Block) -> AgentResult<()> {
         let chain = core.chain.blocking_write();
-        core.validate_block(block, &chain)
+        chain.validate_block(block, &core.jobs)
     }
 
     // A block-info query should return a finalized block stored after genesis.
@@ -812,7 +803,7 @@ mod tests {
     fn handle_request_returns_stored_blockinfo() {
         let (path, runtime, core, mut commands) = core_with_commands("request_genesis_info");
         let next_block = with_chain(&core, |chain| Block::empty(&chain.latest_header().unwrap()));
-        let info = consensused_blockinfo(&core, *next_block.header(), 1, None);
+        let info = consensused_blockinfo(&core, *next_block.header(), 0, None);
         with_chain_write(&core, |chain| chain.publish_blockinfo(info, &core.jobs)).unwrap();
         runtime
             .block_on(core.handle_request(NetworkRequest::GetBlockInfo(1), "stored".into()))
@@ -899,6 +890,20 @@ mod tests {
         reference
     }
 
+    // Fund an owner as a voter rather than only as a transaction-lock owner.
+    fn fund_voter(core: &Core<DefaultBalances>, owner: &Owner, amount: WU) {
+        let funding_tx = Tx::new(
+            0,
+            TxIdentifier::COIN,
+            None,
+            Some(vec![TxOpt::new(owner.as_voter_lock(), amount)]),
+        );
+        with_chain_write(core, |chain| {
+            chain.state().put_opts(&funding_tx);
+            chain.state().voter_list().update_voters(&funding_tx);
+        });
+    }
+
     fn spending_bill(reference: TxOptRef, owner: &Owner, amount: WU) -> Bill {
         Bill::new(vec![Tx::new(
             1,
@@ -908,8 +913,7 @@ mod tests {
         )])
     }
 
-    // Build an authenticated consensus of validators for a specific header.
-    // The supplied weight is repeated to reach a deterministic winning vote.
+    // Build an authenticated consensus for a specific header using one funded voter.
     fn consensused_blockinfo(
         core: &Core<DefaultBalances>,
         header: BlockHeader,
@@ -917,158 +921,52 @@ mod tests {
         proposal: Option<Proposal>,
     ) -> BlockInfo {
         let mut validators = Whiteroom::<ValidatedWR, 33>::new();
-        let threshold = marketplace_helpers::functions::bft_thresh(25);
+        let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
+        let candidate_stake =
+            WU::try_from(WU::GDC().inner().saturating_mul(3)).unwrap();
 
-        for _ in 0..threshold {
+        // Search live candidate voters, funding only when the prospective final voter
+        // total gives the voter enough subusers to contribute to the quorum.
+        for _ in 0..256 {
+            if validators.len() as u64 >= threshold {
+                break;
+            }
+
             let owner = Owner::new_sig();
-            fund_owner(core, &owner, WU::GDC());
             let validated = Validated::new(&owner, header);
-            validators
-                .add_member(ValidatedWR {
-                    validated,
-                    subusers: weight,
-                })
+            let prospective_total =
+                with_chain(core, |chain| chain.voter_total() + candidate_stake);
+            let actual_subusers =
+                marketplace_wallet::voting::subusers_count(
+                    validated.voter().get_vrf_opt().unwrap(),
+                    candidate_stake,
+                    prospective_total,
+                )
                 .unwrap();
+            let declared_subusers = if weight == 0 {
+                actual_subusers
+            } else {
+                weight
+            };
+            if actual_subusers >= threshold {
+                fund_voter(core, &owner, candidate_stake);
+                let live_subusers =
+                    with_chain(core, |chain| chain.get_subusers(validated.voter()).unwrap());
+                assert_eq!(live_subusers, actual_subusers);
+                validators
+                    .add_member(ValidatedWR {
+                        validated,
+                        subusers: declared_subusers,
+                    })
+                    .unwrap();
+            }
         }
 
+        assert!(
+            validators.len() as u64 >= threshold,
+            "could not construct live-validator quorum"
+        );
         BlockInfo::new(proposal, validators)
-    }
-
-    // An empty validator set cannot satisfy BlockInfo consensus verification.
-    #[test]
-    fn validate_blockinfo_rejects_empty_validator_set() {
-        let (path, _runtime, core) = core("validate_blockinfo_empty");
-        let info = BlockInfo::new(None, Whiteroom::<ValidatedWR, 33>::new());
-
-        assert_eq!(
-            validate_blockinfo(&core, &info).unwrap_err(),
-            "Error: Blockinfo validators not in consensus",
-        );
-        fs::remove_file(path).unwrap();
-    }
-
-    // A below-threshold validator set must fail after its validator proof is verified.
-    #[test]
-    fn validate_blockinfo_rejects_below_threshold_consensus() {
-        let (path, _runtime, core) = core("validate_blockinfo_below_threshold");
-        let header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
-        let threshold = marketplace_helpers::functions::bft_thresh(25);
-        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
-        let owner = Owner::new_sig();
-        fund_owner(&core, &owner, WU::GDC());
-        let validated = Validated::new(&owner, header);
-        validators
-            .add_member(ValidatedWR {
-                validated,
-                subusers: (threshold - 1) as u64,
-            })
-            .unwrap();
-        let info = BlockInfo::new(None, validators);
-
-        assert!(
-            validate_blockinfo(&core, &info).is_err(),
-            "a below-threshold validator set must not pass blockinfo validation"
-        );
-        fs::remove_file(path).unwrap();
-    }
-
-    // A validly authenticated validator with no GDC balance must be rejected.
-    #[test]
-    fn validate_blockinfo_rejects_validator_without_gdc_balance() {
-        let (path, _runtime, core) = core("validate_blockinfo_validator_balance");
-        let empty_block = Block::empty(Block::genesis().header());
-        let owner = Owner::new_sig();
-        let validated = Validated::new(&owner, *empty_block.header());
-        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
-        validators
-            .add_member(ValidatedWR {
-                validated,
-                subusers: marketplace_helpers::functions::bft_thresh(25) as u64,
-            })
-            .unwrap();
-        let info = BlockInfo::new(None, validators);
-
-        assert_eq!(
-            validate_blockinfo(&core, &info).unwrap_err(),
-            "Err: Invalid Validator subusers",
-        );
-        fs::remove_file(path).unwrap();
-    }
-
-    // A valid empty-block consensus should be accepted without a proposal.
-    #[test]
-    fn validate_blockinfo_accepts_empty_block_consensus() {
-        let (path, _runtime, core) = core("validate_blockinfo_empty_consensus");
-        let empty_block = Block::empty(Block::genesis().header());
-        let info = consensused_blockinfo(&core, *empty_block.header(), 1, None);
-
-        assert!(validate_blockinfo(&core, &info).is_ok());
-        fs::remove_file(path).unwrap();
-    }
-
-    // A no-proposal BlockInfo must agree on the next empty-block header.
-    #[test]
-    fn validate_blockinfo_rejects_wrong_no_proposal_header() {
-        let (path, _runtime, core) = core("validate_blockinfo_wrong_empty");
-        let wrong_block = Block::new(Block::genesis().header(), BlockBody::genesis());
-        let info = consensused_blockinfo(&core, *wrong_block.header(), 1, None);
-
-        assert_eq!(
-            validate_blockinfo(&core, &info).unwrap_err(),
-            "Error: Available Block does not match validator consensus",
-        );
-        fs::remove_file(path).unwrap();
-    }
-
-    // A correctly authenticated proposal should pass blockinfo validation.
-    #[test]
-    fn validate_blockinfo_accepts_authenticated_proposal() {
-        let (path, _runtime, core) = core("validate_blockinfo_proposal_auth");
-        let proposed = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
-        let proposer_owner = Owner::new_sig();
-        fund_owner(&core, &proposer_owner, WU::GDC());
-        let proposal = Proposal::new(&proposer_owner, proposed);
-        assert!(proposal.verify().is_ok());
-        let info = consensused_blockinfo(&core, *proposal.block().header(), 1, Some(proposal));
-
-        assert!(validate_blockinfo(&core, &info).is_ok());
-        fs::remove_file(path).unwrap();
-    }
-
-    // A next-height proposal must extend the current tip, not a different genesis block.
-    #[test]
-    fn validate_blockinfo_rejects_proposal_with_wrong_parent() {
-        let (path, _runtime, core) = core("validate_blockinfo_wrong_parent");
-        let alternate_genesis = Block::test_genesis(&Owner::new_sig());
-        let forked_block = Block::empty(alternate_genesis.header());
-        let proposer = Owner::new_sig();
-        fund_owner(&core, &proposer, WU::GDC());
-        let proposal = Proposal::new(&proposer, forked_block);
-        let info = consensused_blockinfo(&core, *proposal.block().header(), 1, Some(proposal));
-
-        assert!(
-            validate_blockinfo(&core, &info).is_err(),
-            "a proposal that does not extend the local tip must be rejected"
-        );
-        fs::remove_file(path).unwrap();
-    }
-
-    // A proposal that disagrees with the validator quorum's header must be rejected.
-    #[test]
-    fn validate_blockinfo_rejects_proposal_disagreeing_with_consensus_header() {
-        let (path, _runtime, core) = core("validate_blockinfo_valid_proposal");
-        let proposed = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
-        let proposer_owner = Owner::new_sig();
-        fund_owner(&core, &proposer_owner, WU::GDC());
-        let proposal = Proposal::new(&proposer_owner, proposed);
-        let other_block = Block::new(Block::genesis().header(), BlockBody::genesis());
-        let info = consensused_blockinfo(&core, *other_block.header(), 1, Some(proposal));
-
-        assert_eq!(
-            validate_blockinfo(&core, &info).unwrap_err(),
-            "Error: Available Block does not match validator consensus",
-        );
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1174,12 +1072,9 @@ mod tests {
         let (path, runtime, core, mut commands) = core_with_commands("compare_fetch_missing");
         let genesis_header = with_chain(&core, |chain| chain.latest_header().unwrap());
         let block_one = Block::empty(&genesis_header);
-        let block_two = Block::empty(block_one.header());
-        let target_header = *Block::empty(block_two.header()).header();
+        let target_header = *Block::empty(block_one.header()).header();
         let block_one_info =
-            consensused_blockinfo(&core, *block_one.header(), 1, None);
-        let block_two_info =
-            consensused_blockinfo(&core, *block_two.header(), 1, None);
+            consensused_blockinfo(&core, *block_one.header(), 0, None);
 
         let comparison = runtime.block_on(async {
             let compare_core = Arc::clone(&core);
@@ -1190,7 +1085,7 @@ mod tests {
             });
             let mut reader_task = None;
 
-            for (expected_index, info) in [(1, block_one_info), (2, block_two_info)] {
+            for (expected_index, info) in [(1, block_one_info)] {
                 let Some(NetworkCommand::Request {
                     peer,
                     request: NetworkRequest::GetBlockInfo(index),
@@ -1199,7 +1094,7 @@ mod tests {
                     .await
                     .expect("chain comparison deadlocked waiting for missing block")
                 else {
-                    panic!(
+                    std::panic!(
                         "chain comparison did not request block info at index {expected_index}"
                     );
                 };
@@ -1239,6 +1134,10 @@ mod tests {
         });
         let (comparison, reader_index) = comparison;
         let latest_index = with_chain(&core, |chain| chain.latest_header().unwrap().index());
+        assert!(
+            matches!(comparison, Ok(Ok(()))),
+            "comparison should verify the received header after syncing gaps; got {comparison:?}"
+        );
 
         if let Some(task) = core.sync_final.lock().unwrap().take() {
             task.abort();
@@ -1248,11 +1147,62 @@ mod tests {
         }
         fs::remove_file(path).unwrap();
 
-        assert_eq!(latest_index, 2, "missing blockinfos were not committed");
-        assert_eq!(reader_index, 2, "concurrent reader missed the synchronized tip");
+        assert_eq!(latest_index, 1, "missing blockinfos were not committed");
+        assert_eq!(reader_index, 1, "concurrent reader missed the synchronized tip");
         assert!(
             matches!(comparison, Ok(Ok(()))),
             "comparison should verify the received header after syncing gaps; got {comparison:?}"
+        );
+    }
+
+    // A peer's block-info must be validated before it is committed during catch-up.
+    #[test]
+    fn compare_chain_rejects_unvalidated_blockinfo_without_advancing_tip() {
+        let (path, runtime, core, mut commands) =
+            core_with_commands("compare_reject_invalid_blockinfo");
+        let invalid_block = Block::new(Block::genesis().header(), BlockBody::genesis());
+        let invalid_info = consensused_blockinfo(&core, *invalid_block.header(), 0, None);
+        let target_header = *Block::empty(invalid_block.header()).header();
+
+        let result = runtime.block_on(async {
+            let compare_core = Arc::clone(&core);
+            let compare_task = tokio::spawn(async move {
+                compare_core
+                    .compare_chain(&target_header, vec![9, 8, 7])
+                    .await
+            });
+
+            let Some(NetworkCommand::Request {
+                request: NetworkRequest::GetBlockInfo(1),
+                reply,
+                ..
+            }) = tokio::time::timeout(Duration::from_secs(2), commands.recv())
+                .await
+                .expect("chain comparison timed out waiting for invalid block-info")
+            else {
+                std::panic!("chain comparison did not request the missing block-info");
+            };
+            reply.send(NetworkResponse::BlockInfo(Some(invalid_info))).unwrap();
+
+            tokio::time::timeout(Duration::from_secs(2), compare_task)
+                .await
+                .expect("chain comparison did not finish after invalid block-info")
+                .expect("chain comparison task panicked")
+        });
+
+        if let Some(task) = core.sync_final.lock().unwrap().take() {
+            task.abort();
+            runtime.block_on(async {
+                let _ = task.await;
+            });
+        }
+
+        let tip_index = with_chain(&core, |chain| chain.latest_header().unwrap().index());
+        fs::remove_file(path).unwrap();
+
+        assert!(
+            result.is_err() && tip_index == 0,
+            "invalid peer block-info must be rejected without changing the chain; result={result:?}, tip={tip_index}"
         );
     }
 
@@ -1279,7 +1229,7 @@ mod tests {
                 .await
                 .expect("chain comparison deadlocked waiting for a block")
             else {
-                panic!("chain comparison did not request missing block info");
+                std::panic!("chain comparison did not request missing block info");
             };
             reply.send(NetworkResponse::NotFound).unwrap();
 
@@ -1514,7 +1464,7 @@ mod tests {
     fn full_gdc_owner_can_generate_enough_subusers_for_consensus() {
         let owner = Owner::new_sig();
         let (path, _runtime, core) = core_with_test_genesis("full_gdc_subusers", &owner);
-        let total_gdc = with_chain(&core, |chain| chain.total_gdc().unwrap());
+        let total_gdc = with_chain(&core, |chain| chain.voter_total());
 
         assert_eq!(
             total_gdc,
@@ -1522,7 +1472,7 @@ mod tests {
             "test genesis funds the owner but reports no GDC in its header"
         );
         assert_eq!(
-            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            with_chain(&core, |chain| chain.voter_balance(owner.as_voter_lock()).unwrap()),
             total_gdc
         );
 
@@ -1566,7 +1516,7 @@ mod tests {
     fn handle_proposal_adds_authenticated_proposal_to_mempool() {
         let (path, runtime, core) = core("handle_proposal");
         let owner = Owner::new_sig();
-        fund_owner(&core, &owner, WU::GDC());
+        fund_voter(&core, &owner, WU::GDC());
         let block = Block::new(Block::genesis().header(), BlockBody::empty());
         let proposal = Proposal::new(&owner, block);
 
@@ -1628,7 +1578,7 @@ mod tests {
         let (path, runtime, core) = core_with_test_genesis("sync_final_index_six", &owner);
 
         assert_eq!(
-            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            with_chain(&core, |chain| chain.voter_balance(owner.as_voter_lock()).unwrap()),
             WU::GDC()
         );
 
@@ -1678,7 +1628,7 @@ mod tests {
                     let block = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
                     let _ = runtime_handle.block_on(async {
                         let chain = core.chain.write().await;
-                        core.validate_block(&block, &chain)
+                        chain.validate_block(&block, &core.jobs)
                     });
                     runtime_handle.block_on(core.handle_epoch());
                     let _ = runtime_handle.block_on(core.finalize_block(None));

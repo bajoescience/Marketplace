@@ -126,6 +126,14 @@ impl Owner {
         }
     }
 
+    /// Return lock that can function as a voter
+    /// for sync finalization
+    pub fn as_voter_lock(&self) -> Lock {
+        match self {
+            Self::SIG(wallet) => Lock::VOTER(wallet.hash())
+        }
+    }
+
     pub fn sign(&self, msg: &[u8]) -> Key {
         match self {
             Self::SIG(wallet) => wallet.sign(msg),
@@ -249,6 +257,11 @@ pub enum Lock {
     // Which is the hash of a transactions
     // account id
     ACCOUNT(ID),
+
+    // Identifies if this lock is owned by a voter
+    // and can be used in voting
+    // It single pubkey hash
+    VOTER(ID),
 }
 
 fn unlock(msg_id: &[u8], pubkey_hash: &[u8], sig: &[u8], pubkey: &[u8]) -> AgentResult<()> {
@@ -281,9 +294,12 @@ impl Lock {
         match (self, key) {
             (Self::SIG(pubkey_hash), Key::SIG(sig, pubkey)) => {
                 unlock(msg_id, pubkey_hash, sig, pubkey)
-            }
+            },
             (Self::WHITEROOM(wr_owner), Key::SIG(sig, pubkey)) => {
                 unlock(msg_id, wr_owner, sig, pubkey)
+            },
+            (Self::VOTER(pubkey_hash), Key::SIG(sig, pubkey)) => {
+                unlock(msg_id, pubkey_hash, sig, pubkey)
             }
             _ => Err(format!("Error: Unsupported Lock and Key combinations")),
         }

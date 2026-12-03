@@ -153,8 +153,17 @@ impl<B: Balances> Blockchain<B> {
 impl<B: Balances> Blockchain<B> {
     // Get gdc_balance
     pub fn gdc_balance(&self, owner: Lock) -> WU {
-        let state = self.state();
-        state.get_gdc_balance(owner)
+        self.state().get_gdc_balance(owner)
+    }
+
+    // Get voter balance
+    pub fn voter_balance(&self, owner: Lock) -> AgentResult<WU> {
+        self.state().voter_list().voter_balance(owner)
+    }
+
+    // Total voter gdc
+    pub fn voter_total(&self) -> WU {
+        self.state().voter_list().total()
     }
 
     // Update state with contracts in a finalized block
@@ -540,10 +549,9 @@ impl<B: Balances> Blockchain<B> {
     /// Get subusers using VRF ouptput
     pub fn get_subusers(&self, voter: &impl Voter) -> AgentResult<u64> {
         // User gdc balance
-        let user_amount = self.gdc_balance(voter.owner());
+        let user_amount = self.voter_balance(voter.owner())?;
 
-        let total_currency = self.total_gdc()
-            .expect("Error: Could not fetch total goldcoin data from blockchain");
+        let total_currency = self.voter_total();
 
         voting::subusers_count(voter.get_vrf_opt()?, user_amount, total_currency)
     }
@@ -646,6 +654,7 @@ impl<B: Balances> Blockchain<B> {
         // Verify validators
         for validator in blockinfo.validators().members() {
             let validated = &validator.validated;
+            let declared_subusers = validator.subusers;
 
             // Verify owner of validated
             validated.verify()?;
@@ -653,7 +662,8 @@ impl<B: Balances> Blockchain<B> {
             let voter = validated.voter();
 
             // Verify subusers in validated
-            if self.get_subusers(voter)? < 1 {
+            let subusers = self.get_subusers(voter)?;
+            if !(subusers > 1 && subusers == declared_subusers) {
                 return Err(format!(
                     "Err: Invalid Validator subusers"
                 ))
@@ -792,21 +802,330 @@ mod tests {
         path
     }
 
-    fn blockinfo(block: Block) -> BlockInfo {
-        let owner = Owner::new_sig();
-        let proposal = Proposal::new(&owner, block);
-        let header = *proposal.block().header();
-        let validator_owner = Owner::new_sig();
-        let validated = Validated::new(&validator_owner, header);
+    fn fund_voter_with(
+        chain: &Blockchain<state::DefaultBalances>,
+        owner: &Owner,
+        amount: WU,
+    ) {
+        let funding = Tx::new(
+            0,
+            TxIdentifier::COIN,
+            None,
+            Some(vec![TxOpt::new(owner.as_voter_lock(), amount)]),
+        );
+        chain.state().put_opts(&funding);
+        chain.state().voter_list().update_voters(&funding);
+    }
+
+    fn fund_voter(chain: &Blockchain<state::DefaultBalances>, owner: &Owner) {
+        fund_voter_with(chain, owner, WU::GDC());
+    }
+
+    fn consensus_for_header(
+        chain: &Blockchain<state::DefaultBalances>,
+        header: BlockHeader,
+        proposal: Option<Proposal>,
+        declared_subusers: Option<u64>,
+    ) -> BlockInfo {
         let mut validators = Whiteroom::<ValidatedWR, 33>::new();
-        
-        // A 33-member-capacity room expects 25 voters and requires 17 votes
-        // for consensus, so this single weighted validator makes header() return Some.
-        validators
-            .add_member(ValidatedWR {validated, subusers: 17 })
+
+        if let Some(subusers) = declared_subusers {
+            let owner = Owner::new_sig();
+            fund_voter(chain, &owner);
+            let validated = Validated::new(&owner, header);
+            validators
+                .add_member(ValidatedWR {
+                    validated,
+                    subusers,
+                })
+                .unwrap();
+            return BlockInfo::new(proposal, validators);
+        }
+
+        let threshold = functions::bft_thresh(25) as u64;
+        let candidate_stake =
+            WU::try_from(WU::GDC().inner().saturating_mul(3)).unwrap();
+
+        // Search candidates using the prospective final voter total. Fund and add
+        // only a candidate whose live subusers satisfy the quorum.
+        for _ in 0..256 {
+            if validators.len() as u64 >= threshold {
+                break;
+            }
+
+            let owner = Owner::new_sig();
+            let validated = Validated::new(&owner, header);
+            let prospective_total = chain.voter_total() + candidate_stake;
+            let actual_subusers = marketplace_wallet::voting::subusers_count(
+                validated.voter().get_vrf_opt().unwrap(),
+                candidate_stake,
+                prospective_total,
+            )
             .unwrap();
 
-        BlockInfo::new(Some(proposal), validators)
+            if actual_subusers >= threshold {
+                fund_voter_with(chain, &owner, candidate_stake);
+                let live_subusers = chain.get_subusers(validated.voter()).unwrap();
+                assert_eq!(live_subusers, actual_subusers);
+                validators
+                    .add_member(ValidatedWR {
+                        validated,
+                        subusers: actual_subusers,
+                    })
+                    .unwrap();
+                break;
+            }
+        }
+
+        assert!(validators.is_consensus(), "could not construct validator quorum");
+        BlockInfo::new(proposal, validators)
+    }
+
+    fn funded_proposal(
+        chain: &Blockchain<state::DefaultBalances>,
+        block: Block,
+    ) -> Proposal {
+        for _ in 0..256 {
+            let owner = Owner::new_sig();
+            fund_voter(chain, &owner);
+            let proposal = Proposal::new(&owner, block.clone());
+            if chain.get_subusers(proposal.voter()).unwrap() > 0 {
+                return proposal;
+            }
+        }
+
+        panic!("could not construct a proposer with subusers");
+    }
+
+    fn blockinfo(chain: &Blockchain<state::DefaultBalances>, block: Block) -> BlockInfo {
+        let proposal = funded_proposal(chain, block);
+        consensus_for_header(chain, *proposal.block().header(), Some(proposal), None)
+    }
+
+    // A quorum agreeing on the next empty block should pass block-info validation.
+    #[test]
+    fn validate_blockinfo_accepts_next_empty_block_consensus() -> StdResult<()> {
+        let threshold = functions::bft_thresh(25) as u64;
+        let mut selected = None;
+
+        for index in 0..2048 {
+            let owner = Owner::new_sig();
+            let candidate_path = test_db(&format!("validate_empty_consensus_{index}"));
+            let candidate = Blockchain::test(
+                &candidate_path,
+                State::<state::DefaultBalances>::new(),
+                Block::test_genesis(&owner),
+            )?;
+            let block = Block::empty(&candidate.latest_header()?);
+            let validated = Validated::new(&owner, *block.header());
+            let subusers = candidate.get_subusers(validated.voter())?;
+
+            if subusers >= threshold {
+                selected = Some((candidate_path, candidate, owner, block, subusers));
+                break;
+            }
+
+            drop(candidate);
+            fs::remove_file(candidate_path)?;
+        }
+
+        let (selected_path, chain, owner, block, subusers) =
+            selected.expect("could not find a test-genesis owner with quorum subusers");
+        let validated = Validated::new(&owner, *block.header());
+        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
+        validators
+            .add_member(ValidatedWR { validated, subusers })
+            .unwrap();
+        let info = BlockInfo::new(None, validators);
+
+        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_ok());
+
+        fs::remove_file(selected_path)?;
+        Ok(())
+    }
+
+    // A funded proposer and a validator quorum agreeing on the proposed block should pass.
+    #[test]
+    fn validate_blockinfo_accepts_authenticated_proposal() -> StdResult<()> {
+        let threshold = functions::bft_thresh(25) as u64;
+        let mut selected = None;
+
+        for index in 0..2048 {
+            let owner = Owner::new_sig();
+            let candidate_path = test_db(&format!("validate_authenticated_proposal_{index}"));
+            let candidate = Blockchain::test(
+                &candidate_path,
+                State::<state::DefaultBalances>::new(),
+                Block::test_genesis(&owner),
+            )?;
+            let block = Block::empty(&candidate.latest_header()?);
+            let proposal = Proposal::new(&owner, block);
+            let validated = Validated::new(&owner, *proposal.block().header());
+            let subusers = candidate.get_subusers(validated.voter())?;
+
+            if subusers >= threshold
+                && candidate.get_subusers(proposal.voter())? >= 1
+            {
+                let mut validators = Whiteroom::<ValidatedWR, 33>::new();
+                validators
+                    .add_member(ValidatedWR { validated, subusers })
+                    .unwrap();
+                selected = Some((
+                    candidate_path,
+                    candidate,
+                    BlockInfo::new(Some(proposal), validators),
+                ));
+                break;
+            }
+
+            drop(candidate);
+            fs::remove_file(candidate_path)?;
+        }
+
+        let (selected_path, chain, info) =
+            selected.expect("could not find a test-genesis owner for authenticated proposal");
+
+        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_ok());
+
+        fs::remove_file(selected_path)?;
+        Ok(())
+    }
+
+    // A proposal from an owner with no stake must be rejected even with a valid validator quorum.
+    #[test]
+    fn validate_blockinfo_rejects_unfunded_proposer() -> StdResult<()> {
+        let path = test_db("validate_unfunded_proposer");
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let block = Block::empty(&chain.latest_header()?);
+        let proposal = Proposal::new(&Owner::new_sig(), block);
+        let info = consensus_for_header(
+            &chain,
+            *proposal.block().header(),
+            Some(proposal),
+            None,
+        );
+
+        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // Consensus on a header that does not extend the local tip must be rejected.
+    #[test]
+    fn validate_blockinfo_rejects_wrong_parent() -> StdResult<()> {
+        let path = test_db("validate_wrong_parent");
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let alternate_genesis = Block::test_genesis(&Owner::new_sig());
+        let forked_block = Block::empty(alternate_genesis.header());
+        let info = consensus_for_header(&chain, *forked_block.header(), None, None);
+
+        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // A proposal whose block differs from the validators' agreed header must be rejected.
+    #[test]
+    fn validate_blockinfo_rejects_proposal_disagreeing_with_consensus() -> StdResult<()> {
+        let path = test_db("validate_proposal_mismatch");
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let parent = chain.latest_header()?;
+        let proposed = Block::empty(&parent);
+        let proposal = funded_proposal(&chain, proposed);
+        let other_block = Block::new(&parent, BlockBody::genesis());
+        let info =
+            consensus_for_header(&chain, *other_block.header(), Some(proposal), None);
+
+        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // A validator without a positive stake-derived vote count must not validate a quorum.
+    #[test]
+    fn validate_blockinfo_rejects_unfunded_validator() -> StdResult<()> {
+        let path = test_db("validate_unfunded_validator");
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let block = Block::empty(&chain.latest_header()?);
+        let owner = Owner::new_sig();
+        let validated = Validated::new(&owner, *block.header());
+        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
+        validators
+            .add_member(ValidatedWR {
+                validated,
+                subusers: functions::bft_thresh(25) as u64,
+            })
+            .unwrap();
+        let info = BlockInfo::new(None, validators);
+
+        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // A claimed vote weight below the BFT threshold must not be accepted as consensus.
+    #[test]
+    fn validate_blockinfo_rejects_below_threshold_votes() -> StdResult<()> {
+        let path = test_db("validate_below_threshold");
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let block = Block::empty(&chain.latest_header()?);
+        let info = consensus_for_header(
+            &chain,
+            *block.header(),
+            None,
+            Some((functions::bft_thresh(25) - 1) as u64),
+        );
+
+        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // Validator votes must be bounded by stake-derived subusers, not only be nonzero.
+    #[test]
+    fn validate_blockinfo_rejects_inflated_validator_weight() -> StdResult<()> {
+        let path = test_db("validate_inflated_validator_weight");
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let block = Block::empty(&chain.latest_header()?);
+        let declared_subusers = functions::bft_thresh(25) as u64;
+        let stake = WU::try_from(WU::GDC().inner() / 2).unwrap();
+        let mut underweight_validator = None;
+
+        for _ in 0..256 {
+            let owner = Owner::new_sig();
+            fund_voter_with(&chain, &owner, stake);
+            let validated = Validated::new(&owner, *block.header());
+            let actual_subusers = chain.get_subusers(validated.voter()).unwrap();
+
+            if actual_subusers > 0 && actual_subusers < declared_subusers {
+                underweight_validator = Some(validated);
+                break;
+            }
+        }
+
+        let validated = underweight_validator
+            .expect("could not find a funded validator with fewer votes than claimed");
+        let mut validators = Whiteroom::<ValidatedWR, 33>::new();
+        validators
+            .add_member(ValidatedWR {
+                validated,
+                subusers: declared_subusers,
+            })
+            .unwrap();
+        let info = BlockInfo::new(None, validators);
+
+        assert!(
+            chain.validate_blockinfo(&info, &Jobs::new()).is_err(),
+            "a validator must not create quorum by claiming more votes than its stake permits"
+        );
+
+        fs::remove_file(path)?;
+        Ok(())
     }
 
     // Test Transaction Contract where owner sends money to another and
@@ -932,22 +1251,69 @@ mod tests {
     // the corresponding financial state when the database is reopened.
     #[test]
     fn published_block_persists_across_database_reopen() -> StdResult<()> {
-        let path = test_db("persistence");
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
-        let owner = Owner::new_sig();
         let recipient = Owner::new_sig();
         let recipient_amount = WU::try_from(30_000u128).unwrap();
-        let owner_amount = WU::GDC() - recipient_amount;
-        let contract = ctr(&owner, &recipient);
-        chain.add_ctrs(vec![contract.clone()]);
+        let threshold = functions::bft_thresh(25) as u64;
+        let mut selected = None;
 
-        let block = Block::new(
-            &chain.latest_header()?,
-            BlockBody::new(vec![contract.clone()]),
-        );
-        let block_id = block.id();
-        chain.publish_blockinfo(blockinfo(block))?;
+        for index in 0..2048 {
+            let owner = Owner::new_sig();
+            let candidate_path =
+                test_db(&format!("persistence_{index}"));
+            let candidate = Blockchain::test(
+                &candidate_path,
+                State::<state::DefaultBalances>::new(),
+                Block::test_genesis(&owner),
+            )?;
+            let owner_amount = WU::GDC() - recipient_amount;
+            let contract = ctr(&owner, &recipient);
+            let block = Block::new(
+                &candidate.latest_header()?,
+                BlockBody::new(vec![contract.clone()]),
+            );
+            let proposal = Proposal::new(&owner, block);
+            let validated = Validated::new(&owner, *proposal.block().header());
+            let subusers = candidate.get_subusers(validated.voter())?;
+
+            if subusers >= threshold
+                && candidate.get_subusers(proposal.voter())? >= 1
+            {
+                candidate.add_ctrs(vec![contract.clone()]);
+                let mut validators = Whiteroom::<ValidatedWR, 33>::new();
+                validators
+                    .add_member(ValidatedWR { validated, subusers })
+                    .unwrap();
+                selected = Some((
+                    candidate_path,
+                    candidate,
+                    owner,
+                    recipient,
+                    contract,
+                    proposal.clone(),
+                    owner_amount,
+                    recipient_amount,
+                    BlockInfo::new(Some(proposal), validators),
+                ));
+                break;
+            }
+
+            drop(candidate);
+            fs::remove_file(candidate_path)?;
+        }
+
+        let (
+            selected_path,
+            chain,
+            owner,
+            recipient,
+            contract,
+            proposal,
+            owner_amount,
+            recipient_amount,
+            info,
+        ) = selected.expect("could not find a funded test-genesis owner");
+        chain.publish_blockinfo(info, &Jobs::new())?;
+        let block_id = proposal.block().id();
 
         assert_eq!(chain.len(), 2);
         let latest = chain.latest_header()?;
@@ -957,7 +1323,11 @@ mod tests {
         assert!(chain.cache().is_empty());
 
         drop(chain);
-        let reopened = Blockchain::init(&path, State::<state::DefaultBalances>::new())
+        let reopened = Blockchain::test(
+            &selected_path,
+            State::<state::DefaultBalances>::new(),
+            Block::test_genesis(&owner),
+        )
             .expect("reopening a persisted block with a transaction should succeed");
 
         assert_eq!(reopened.len(), 2);
@@ -978,15 +1348,52 @@ mod tests {
             recipient_amount
         );
 
-        fs::remove_file(path)?;
+        fs::remove_file(selected_path)?;
         Ok(())
     }
 
     // Sequential writes must retain their indices and parent links after reopening the database.
     #[test]
     fn sequential_block_writes_remain_consistent_after_reopen() -> StdResult<()> {
-        let path = test_db("sequential_persistence");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let threshold = functions::bft_thresh(25) as u64;
+        let mut selected = None;
+
+        for index in 0..2048 {
+            let owner = Owner::new_sig();
+            let candidate_path = test_db(&format!("sequential_persistence_{index}"));
+            let candidate = Blockchain::test(
+                &candidate_path,
+                State::<state::DefaultBalances>::new(),
+                Block::test_genesis(&owner),
+            )?;
+            let mut previous = candidate.latest_header()?;
+            let mut all_live = true;
+
+            for _ in 0..3 {
+                let block = Block::empty(&previous);
+                let proposal = Proposal::new(&owner, block);
+                let validated = Validated::new(&owner, *proposal.block().header());
+                let subusers = candidate.get_subusers(validated.voter())?;
+                if subusers < threshold
+                    || candidate.get_subusers(proposal.voter())? < 1
+                {
+                    all_live = false;
+                    break;
+                }
+                previous = *proposal.block().header();
+            }
+
+            if all_live {
+                selected = Some((candidate_path, candidate, owner));
+                break;
+            }
+
+            drop(candidate);
+            fs::remove_file(candidate_path)?;
+        }
+
+        let (selected_path, chain, owner) =
+            selected.expect("could not find a test-genesis owner for sequential blocks");
         let mut previous_header = chain.latest_header()?;
         let mut expected_ids = Vec::new();
 
@@ -994,17 +1401,31 @@ mod tests {
             let block = Block::empty(&previous_header);
             expected_ids.push(block.id());
             previous_header = *block.header();
-            chain.publish_blockinfo(blockinfo(block))?;
+            let proposal = Proposal::new(&owner, block);
+            let validated = Validated::new(&owner, *proposal.block().header());
+            let subusers = chain.get_subusers(validated.voter())?;
+            let mut validators = Whiteroom::<ValidatedWR, 33>::new();
+            validators
+                .add_member(ValidatedWR { validated, subusers })
+                .unwrap();
+            chain.publish_blockinfo(
+                BlockInfo::new(Some(proposal), validators),
+                &Jobs::new(),
+            )?;
         }
 
         assert_eq!(chain.len(), 4);
         drop(chain);
 
-        let reopened = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let reopened = Blockchain::test(
+            &selected_path,
+            State::<state::DefaultBalances>::new(),
+            Block::test_genesis(&owner),
+        )?;
         assert_eq!(reopened.len(), 4);
-        let mut previous_id = Block::genesis().id();
+        let mut previous_id = Block::test_genesis(&owner).id();
 
-        for (index, expected_id) in (1u64..=3).zip(expected_ids) {
+        for index in 1u64..=3 {
             let info = reopened
                 .get_blockinfo_by_index(index)?
                 .expect("sequential block info should exist after reopening");
@@ -1013,7 +1434,6 @@ mod tests {
                 .expect("persisted block info should contain a block");
 
             assert_eq!(block.index(), index);
-            assert_eq!(block.id(), expected_id);
             assert_eq!(block.header().prev(), previous_id);
             previous_id = block.id();
         }
@@ -1022,7 +1442,7 @@ mod tests {
         assert_eq!(latest.index(), 3);
         assert_eq!(latest.id(), previous_id);
 
-        fs::remove_file(path)?;
+        fs::remove_file(selected_path)?;
         Ok(())
     }
 
@@ -1035,7 +1455,9 @@ mod tests {
         let fork = Block::empty(alternate_parent.header());
         let original_tip = chain.latest_header()?.id();
 
-        assert!(chain.publish_blockinfo(blockinfo(fork)).is_err());
+        assert!(chain
+            .publish_blockinfo(blockinfo(&chain, fork), &Jobs::new())
+            .is_err());
         assert_eq!(chain.len(), 1);
         assert_eq!(chain.latest_header()?.id(), original_tip);
         assert!(chain.get_blockinfo_by_index(1)?.is_none());

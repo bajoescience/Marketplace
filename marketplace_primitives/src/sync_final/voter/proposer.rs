@@ -61,7 +61,7 @@ impl Proposer {
 impl Voter for Proposer {
     /// Get lock object representing proposer
     fn owner(&self) -> Lock {
-        Lock::SIG(functions::hash(self.pk()))
+        Lock::VOTER(functions::hash(self.pk()))
     }
 
     // Get proposer seed
