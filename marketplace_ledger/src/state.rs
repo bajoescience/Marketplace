@@ -89,6 +89,72 @@ impl DefaultBalances {
     }
 }
 
+// Store state for the voters
+#[derive(Clone)]
+pub struct VoterState<B: Balances> {
+    list: B,
+    total: WU,
+}
+
+impl<B: Balances> VoterState<B> {
+    pub fn new() -> Self {
+        Self { 
+            list: B::new(), 
+            total: WU::default() 
+        }
+    }
+
+    // Update voter list with 
+    // voter utxos
+    pub fn update_voters(&mut self, tx: &Tx) {
+        // Tx must be a transaction identifier
+        let TxIdentifier::COIN = tx.tid() else {
+            return;
+        };
+
+        // Voters only exist for gdc
+        let balances = &mut self.list;
+
+        // Check inputs of tx for any voter owners
+        for ipt in tx.ipts() {
+            // Get spent transaction outputs from
+            // voters list if it exists
+            // and update total voters gdc
+            if let Some(stxo) = balances.get(*ipt) {
+                self.total = self.total - stxo.amount();
+            };
+        }
+
+        // Add outputs to balances
+        // for voters only
+        for (index, utxo) in tx.opts().iter().enumerate() {
+            if let Lock::VOTER(_) = utxo.lock() {
+                let utxo_ref = TxOptRef::new(tx.id(), index);
+
+                // Add utxo to balance and update total voters gdc
+                balances.put(utxo_ref, utxo.clone());
+                self.total = self.total + utxo.amount();
+            }
+        }
+    }
+
+    pub fn total(&self) -> WU {
+        self.total
+    }
+
+    // Voter balance that only exists for voters
+    pub fn voter_balance(&self, owner: Lock) -> AgentResult<WU> {
+        let Lock::VOTER(_) = owner else {
+            return Err(format!(
+                "Err: owner {} is not a Voter",
+                functions::from_bytes(&owner.id())
+            ))
+        };
+
+        Ok(self.list.balance(owner))
+    }
+}
+
 /// A state is the summary of all financial history in memory
 ///
 /// The state keeps all Tokens on the first layer, and then keeps all
@@ -99,6 +165,9 @@ pub struct State<B: Balances> {
 
     // Hashmap<token acc_id, (Balances, initial tokens)>
     tokens: HashMap<ID, (B, WU)>,
+
+    // Voters list storing list of voters
+    voters: VoterState<B>,
 }
 
 impl<B: Balances> State<B> {
@@ -106,12 +175,18 @@ impl<B: Balances> State<B> {
         Self {
             coin: B::new(),
             tokens: HashMap::new(),
+            voters: VoterState::new(), 
         }
     }
 
     /// Get goldcoin balance sheet
     pub fn get_mut_coin_balance_list(&mut self) -> &mut B {
         &mut self.coin
+    }
+
+    /// Get voters coin balance list
+    pub fn voter_list(&mut self) -> &mut VoterState<B> {
+        &mut self.voters
     }
 
     /// Get token balance sheet and total amount of token available
@@ -140,7 +215,10 @@ impl<B: Balances> State<B> {
 
         Ok(balances)
     }
+}
 
+// Getter methods
+impl<B: Balances> State<B> {
     /// Get gdc balance of an owner
     pub fn get_gdc_balance(&self, owner: Lock) -> WU {
         self.coin.balance(owner)
@@ -243,22 +321,32 @@ impl<B: Balances> State<B> {
             .expect("Illegal: Token should exist, but not found");
 
         // Add each input back to the state
-        for (index, utxo) in tx.opts().iter().rev().enumerate() {
+        for (index, utxo) in tx.opts().iter().enumerate() {
             let ipt = TxOptRef::new(tx.id(), index);
             balances.put(ipt, utxo.clone());
         }
     }
 
-    // Update state with ctr
+    /// Update state with ctr
+    /// This only done
+    /// when adding new finalized blocks
     pub fn update_state_with_ctr(&mut self, ctr: &Contract) -> AgentResult<()> {
         match ctr {
             Contract::JOB(jobctr) => {
                 let tx = jobctr.get_tx()?;
                 self.put_opts(&tx);
+
+                // Update voter list
+                // using inputs and outputs from transaction
+                self.voter_list().update_voters(&tx);
             }
             Contract::TX(txctr) => {
                 for tx in txctr.get_txs() {
                     self.put_opts(tx);
+
+                    // Update voter list
+                    // using inputs and outputs from transaction
+                    self.voter_list().update_voters(tx);
                 }
             }
         }
