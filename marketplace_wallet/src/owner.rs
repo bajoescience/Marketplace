@@ -126,6 +126,14 @@ impl Owner {
         }
     }
 
+    /// Return lock that can function as a voter
+    /// for sync finalization
+    pub fn as_voter_lock(&self) -> Lock {
+        match self {
+            Self::SIG(wallet) => Lock::VOTER(wallet.hash())
+        }
+    }
+
     pub fn sign(&self, msg: &[u8]) -> Key {
         match self {
             Self::SIG(wallet) => wallet.sign(msg),
