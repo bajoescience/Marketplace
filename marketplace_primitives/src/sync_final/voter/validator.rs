@@ -60,7 +60,7 @@ impl Validator {
 impl Voter for Validator {
     /// Get lock object representing proposer
     fn owner(&self) -> Lock {
-        Lock::SIG(functions::hash(self.pk()))
+        Lock::VOTER(functions::hash(self.pk()))
     }
 
     fn seed(&self) -> ID {

@@ -214,7 +214,7 @@ impl Tx {
     // Initialize test genesis gdc
     pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
         // Belongs to founder
-        let opts = vec![TxOpt::new(owner.as_loc(), amount)];
+        let opts = vec![TxOpt::new(owner.as_voter_lock(), amount)];
 
         // This timestamp is a constant
         let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();

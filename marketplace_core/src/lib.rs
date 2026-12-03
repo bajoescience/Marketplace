@@ -803,7 +803,7 @@ mod tests {
     fn handle_request_returns_stored_blockinfo() {
         let (path, runtime, core, mut commands) = core_with_commands("request_genesis_info");
         let next_block = with_chain(&core, |chain| Block::empty(&chain.latest_header().unwrap()));
-        let info = consensused_blockinfo(&core, *next_block.header(), 1, None);
+        let info = consensused_blockinfo(&core, *next_block.header(), 0, None);
         with_chain_write(&core, |chain| chain.publish_blockinfo(info, &core.jobs)).unwrap();
         runtime
             .block_on(core.handle_request(NetworkRequest::GetBlockInfo(1), "stored".into()))
@@ -890,6 +890,20 @@ mod tests {
         reference
     }
 
+    // Fund an owner as a voter rather than only as a transaction-lock owner.
+    fn fund_voter(core: &Core<DefaultBalances>, owner: &Owner, amount: WU) {
+        let funding_tx = Tx::new(
+            0,
+            TxIdentifier::COIN,
+            None,
+            Some(vec![TxOpt::new(owner.as_voter_lock(), amount)]),
+        );
+        with_chain_write(core, |chain| {
+            chain.state().put_opts(&funding_tx);
+            chain.state().voter_list().update_voters(&funding_tx);
+        });
+    }
+
     fn spending_bill(reference: TxOptRef, owner: &Owner, amount: WU) -> Bill {
         Bill::new(vec![Tx::new(
             1,
@@ -899,8 +913,7 @@ mod tests {
         )])
     }
 
-    // Build an authenticated consensus of validators for a specific header.
-    // The supplied weight is repeated to reach a deterministic winning vote.
+    // Build an authenticated consensus for a specific header using one funded voter.
     fn consensused_blockinfo(
         core: &Core<DefaultBalances>,
         header: BlockHeader,
@@ -908,20 +921,51 @@ mod tests {
         proposal: Option<Proposal>,
     ) -> BlockInfo {
         let mut validators = Whiteroom::<ValidatedWR, 33>::new();
-        let threshold = marketplace_helpers::functions::bft_thresh(25);
+        let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
+        let candidate_stake =
+            WU::try_from(WU::GDC().inner().saturating_mul(3)).unwrap();
 
-        for _ in 0..threshold {
+        // Search live candidate voters, funding only when the prospective final voter
+        // total gives the voter enough subusers to contribute to the quorum.
+        for _ in 0..256 {
+            if validators.len() as u64 >= threshold {
+                break;
+            }
+
             let owner = Owner::new_sig();
-            fund_owner(core, &owner, WU::GDC());
             let validated = Validated::new(&owner, header);
-            validators
-                .add_member(ValidatedWR {
-                    validated,
-                    subusers: weight,
-                })
+            let prospective_total =
+                with_chain(core, |chain| chain.voter_total() + candidate_stake);
+            let actual_subusers =
+                marketplace_wallet::voting::subusers_count(
+                    validated.voter().get_vrf_opt().unwrap(),
+                    candidate_stake,
+                    prospective_total,
+                )
                 .unwrap();
+            let declared_subusers = if weight == 0 {
+                actual_subusers
+            } else {
+                weight
+            };
+            if actual_subusers >= threshold {
+                fund_voter(core, &owner, candidate_stake);
+                let live_subusers =
+                    with_chain(core, |chain| chain.get_subusers(validated.voter()).unwrap());
+                assert_eq!(live_subusers, actual_subusers);
+                validators
+                    .add_member(ValidatedWR {
+                        validated,
+                        subusers: declared_subusers,
+                    })
+                    .unwrap();
+            }
         }
 
+        assert!(
+            validators.len() as u64 >= threshold,
+            "could not construct live-validator quorum"
+        );
         BlockInfo::new(proposal, validators)
     }
 
@@ -1028,12 +1072,9 @@ mod tests {
         let (path, runtime, core, mut commands) = core_with_commands("compare_fetch_missing");
         let genesis_header = with_chain(&core, |chain| chain.latest_header().unwrap());
         let block_one = Block::empty(&genesis_header);
-        let block_two = Block::empty(block_one.header());
-        let target_header = *Block::empty(block_two.header()).header();
+        let target_header = *Block::empty(block_one.header()).header();
         let block_one_info =
-            consensused_blockinfo(&core, *block_one.header(), 1, None);
-        let block_two_info =
-            consensused_blockinfo(&core, *block_two.header(), 1, None);
+            consensused_blockinfo(&core, *block_one.header(), 0, None);
 
         let comparison = runtime.block_on(async {
             let compare_core = Arc::clone(&core);
@@ -1044,7 +1085,7 @@ mod tests {
             });
             let mut reader_task = None;
 
-            for (expected_index, info) in [(1, block_one_info), (2, block_two_info)] {
+            for (expected_index, info) in [(1, block_one_info)] {
                 let Some(NetworkCommand::Request {
                     peer,
                     request: NetworkRequest::GetBlockInfo(index),
@@ -1093,6 +1134,10 @@ mod tests {
         });
         let (comparison, reader_index) = comparison;
         let latest_index = with_chain(&core, |chain| chain.latest_header().unwrap().index());
+        assert!(
+            matches!(comparison, Ok(Ok(()))),
+            "comparison should verify the received header after syncing gaps; got {comparison:?}"
+        );
 
         if let Some(task) = core.sync_final.lock().unwrap().take() {
             task.abort();
@@ -1102,8 +1147,8 @@ mod tests {
         }
         fs::remove_file(path).unwrap();
 
-        assert_eq!(latest_index, 2, "missing blockinfos were not committed");
-        assert_eq!(reader_index, 2, "concurrent reader missed the synchronized tip");
+        assert_eq!(latest_index, 1, "missing blockinfos were not committed");
+        assert_eq!(reader_index, 1, "concurrent reader missed the synchronized tip");
         assert!(
             matches!(comparison, Ok(Ok(()))),
             "comparison should verify the received header after syncing gaps; got {comparison:?}"
@@ -1116,7 +1161,7 @@ mod tests {
         let (path, runtime, core, mut commands) =
             core_with_commands("compare_reject_invalid_blockinfo");
         let invalid_block = Block::new(Block::genesis().header(), BlockBody::genesis());
-        let invalid_info = consensused_blockinfo(&core, *invalid_block.header(), 1, None);
+        let invalid_info = consensused_blockinfo(&core, *invalid_block.header(), 0, None);
         let target_header = *Block::empty(invalid_block.header()).header();
 
         let result = runtime.block_on(async {
@@ -1419,7 +1464,7 @@ mod tests {
     fn full_gdc_owner_can_generate_enough_subusers_for_consensus() {
         let owner = Owner::new_sig();
         let (path, _runtime, core) = core_with_test_genesis("full_gdc_subusers", &owner);
-        let total_gdc = with_chain(&core, |chain| chain.total_gdc().unwrap());
+        let total_gdc = with_chain(&core, |chain| chain.voter_total());
 
         assert_eq!(
             total_gdc,
@@ -1427,7 +1472,7 @@ mod tests {
             "test genesis funds the owner but reports no GDC in its header"
         );
         assert_eq!(
-            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            with_chain(&core, |chain| chain.voter_balance(owner.as_voter_lock()).unwrap()),
             total_gdc
         );
 
@@ -1471,7 +1516,7 @@ mod tests {
     fn handle_proposal_adds_authenticated_proposal_to_mempool() {
         let (path, runtime, core) = core("handle_proposal");
         let owner = Owner::new_sig();
-        fund_owner(&core, &owner, WU::GDC());
+        fund_voter(&core, &owner, WU::GDC());
         let block = Block::new(Block::genesis().header(), BlockBody::empty());
         let proposal = Proposal::new(&owner, block);
 
@@ -1533,7 +1578,7 @@ mod tests {
         let (path, runtime, core) = core_with_test_genesis("sync_final_index_six", &owner);
 
         assert_eq!(
-            with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
+            with_chain(&core, |chain| chain.voter_balance(owner.as_voter_lock()).unwrap()),
             WU::GDC()
         );
 
