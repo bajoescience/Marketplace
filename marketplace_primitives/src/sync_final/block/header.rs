@@ -32,7 +32,7 @@ impl BlockHeader {
             prev: [0u8; 32],
 
             // Amount of new gdc
-            total_gdc: GENESIS_AMOUNT,
+            total_gdc: GENESIS_AMOUNT * WU::try_from(2).unwrap(),
 
             // Max 255 bit number which means a
             // whiteroom selection probability of 1

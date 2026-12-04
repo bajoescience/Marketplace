@@ -158,12 +158,12 @@ impl<B: Balances> Blockchain<B> {
 
     // Get voter balance
     pub fn voter_balance(&self, owner: Lock) -> AgentResult<WU> {
-        self.state().voter_list().voter_balance(owner)
+        self.state().get_voter_list().voter_balance(owner)
     }
 
     // Total voter gdc
     pub fn voter_total(&self) -> WU {
-        self.state().voter_list().total()
+        self.state().get_voter_list().total()
     }
 
     // Update state with contracts in a finalized block
@@ -196,30 +196,19 @@ impl<B: Balances> Blockchain<B> {
         jobctr: &JobContract,
     ) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
         // Get goldcoin utxo list, which is the only currency that work can be done with
-        let mut state = self.state();
-        let balances = state.get_mut_coin_balance_list();
+        let state = self.state();
 
-        // List of utxos
-        let mut ref_opts: Vec<(TxOptRef, TxOpt)> = Vec::new();
+        // This is safe because we only take inputs from the
+        // incomplete transaction
+        let job_tx = jobctr.get_tx();
 
-        for utxo_ref in jobctr.work().ipts() {
-            // Ensure utxo exists
-            let Some(utxo) = balances.get(*utxo_ref) else {
-                // If utxo does not exist revert state
-                state.revert_jobctr_utxos(ref_opts);
-                
-                return Err(format!(
-                    "Error: Tx Output {} not found.",
-                    functions::from_bytes(&utxo_ref.id())
-                ));
-            };
+        let ref_opts= state.get_ref_opts(&jobctr.get_tx())?;
 
-            // Add utxo to removed utxos
-            ref_opts.push((utxo_ref.clone(), utxo));
-
+        // Unlock each input coin
+        for (_, utxo) in &ref_opts {
             if let Err(e) = jobctr.unlock_utxo(&utxo) {
                 // Revert removed utxos
-                state.revert_jobctr_utxos(ref_opts);
+                state.revert_ref_opts(&job_tx, ref_opts, None);
                 return Err(e);
             };
         }
@@ -233,7 +222,7 @@ impl<B: Balances> Blockchain<B> {
 
         if ipt_sum != jobctr.work().work_size().into() {
             // Revert removed utxos
-            state.revert_jobctr_utxos(ref_opts);
+            state.revert_ref_opts(&job_tx, ref_opts, None);
             return Err(format!(
                 "Err: Workptr work size is not equal to Tx ipts specified"
             ))
@@ -247,7 +236,7 @@ impl<B: Balances> Blockchain<B> {
     /// Never use this in blockchain.rs which can easily
     /// cause deadlock 
     pub fn revert_jobctr_utxos(&self, utxos: Vec<(TxOptRef, TxOpt)>) {
-        let mut state = self.state();
+        let state = self.state();
         state.revert_jobctr_utxos(utxos);
     }
 
@@ -255,7 +244,7 @@ impl<B: Balances> Blockchain<B> {
     // If inputs could not be found, a double spend error is assumed.
     pub fn get_bill_utxos(&self, txctr: &TxContract) -> AgentResult<()> {
         // Get mutable state
-        let mut state = self.state();
+        let state = self.state();
 
         // Get the referenced utxos for each transaction.
         // If any issues occur, rollback the removed
@@ -274,14 +263,14 @@ impl<B: Balances> Blockchain<B> {
                     // Check if txctr owns utxos
                     for (_, utxo) in ref_opts {
                         if let Err(e) = txctr.unlock_utxo(&utxo) {
-                            self.revert_txctr_utxos(tx_ref_opts, &mut state);
+                            self.revert_txctr_utxos(tx_ref_opts, &state);
                             return Err(e);
                         }
                     }
                 }
                 Err(e) => {
                     // Revert state changes
-                    self.revert_txctr_utxos(tx_ref_opts, &mut state);
+                    self.revert_txctr_utxos(tx_ref_opts, &state);
                     return Err(e);
                 }
             };
@@ -293,10 +282,10 @@ impl<B: Balances> Blockchain<B> {
     fn revert_txctr_utxos(
         &self, 
         tx_ref_opts: Vec<(&Tx, Vec<(TxOptRef, TxOpt)>)>, 
-        state: &mut MutexGuard<'_, State<B>>
+        state: &MutexGuard<'_, State<B>>
     ) {
         for (tx, ref_opts) in tx_ref_opts {
-            state.revert_ref_opts(tx, ref_opts);
+            state.revert_ref_opts(tx, ref_opts, None);
         }
     }
 }
@@ -814,7 +803,7 @@ mod tests {
             Some(vec![TxOpt::new(owner.as_voter_lock(), amount)]),
         );
         chain.state().put_opts(&funding);
-        chain.state().voter_list().update_voters(&funding);
+        chain.state().get_mut_voter_list().update_voters(&funding);
     }
 
     fn fund_voter(chain: &Blockchain<state::DefaultBalances>, owner: &Owner) {
@@ -1544,7 +1533,7 @@ mod tests {
         let input_ref = TxOptRef::new([71; 32], 0);
         let input_amount = WU::try_from(100u128).unwrap();
         {
-            let mut state = chain.state();
+            let state = chain.state();
             state
                 .get_mut_coin_balance_list()
                 .put(input_ref, TxOpt::new(lock, input_amount));
@@ -1587,8 +1576,8 @@ mod tests {
         let first_amount = WU::try_from(100u128).unwrap();
         let second_amount = WU::try_from(100u128).unwrap();
         {
-            let mut state = chain.state();
-            let balances = state.get_mut_coin_balance_list();
+            let state = chain.state();
+            let mut balances = state.get_mut_coin_balance_list();
             balances.put(first_ref, TxOpt::new(lock, first_amount));
             balances.put(second_ref, TxOpt::new(lock, second_amount));
         }
@@ -1637,8 +1626,8 @@ mod tests {
         let first_output = TxOpt::new(lock, WU::try_from(100u128).unwrap());
         let second_output = TxOpt::new(unauthenticated_lock, WU::try_from(200u128).unwrap());
         {
-            let mut state = chain.state();
-            let balances = state.get_mut_coin_balance_list();
+            let state = chain.state();
+            let mut balances = state.get_mut_coin_balance_list();
             balances.put(first_ref, first_output);
             balances.put(second_ref, second_output);
         }
@@ -1687,8 +1676,8 @@ mod tests {
             WU::try_from(200u128).unwrap(),
         ];
         {
-            let mut state = chain.state();
-            let balances = state.get_mut_coin_balance_list();
+            let state = chain.state();
+            let mut balances = state.get_mut_coin_balance_list();
             for (reference, amount) in refs.iter().zip(amounts.iter()) {
                 balances.put(*reference, TxOpt::new(lock, *amount));
             }
@@ -1736,8 +1725,8 @@ mod tests {
         ];
         
         {
-            let mut state = chain.state();
-            let balances = state.get_mut_coin_balance_list();
+            let state = chain.state();
+            let mut balances = state.get_mut_coin_balance_list();
             for (reference, output) in refs.iter().zip(outputs.iter()) {
                 balances.put(*reference, *output);
             }
@@ -1783,8 +1772,8 @@ mod tests {
         let state: State<state::DefaultBalances> = State::new();
         let chain = Blockchain::init(&path, state)?;
         {
-            let mut state = chain.state();
-            let balances = state.get_mut_coin_balance_list();
+            let state = chain.state();
+            let mut balances = state.get_mut_coin_balance_list();
             balances.put(refs[0], TxOpt::new(first_lock, amount));
             balances.put(refs[1], TxOpt::new(second_lock, amount));
         }
@@ -1836,8 +1825,8 @@ mod tests {
             WU::try_from(4_000u128).unwrap(),
         ];
         {
-            let mut state = chain.state();
-            let balances = state.get_mut_coin_balance_list();
+            let state = chain.state();
+            let mut balances = state.get_mut_coin_balance_list();
             for (reference, amount) in refs.iter().zip(input_amounts.iter()) {
                 balances.put(*reference, TxOpt::new(lock, *amount));
             }
@@ -1882,8 +1871,8 @@ mod tests {
             WU::try_from(4_000u128).unwrap(),
         ];
         {
-            let mut state = chain.state();
-            let balances = state.get_mut_coin_balance_list();
+            let state = chain.state();
+            let mut balances = state.get_mut_coin_balance_list();
             for (reference, amount) in refs.iter().zip(input_amounts.iter()) {
                 balances.put(*reference, TxOpt::new(lock, *amount));
             }

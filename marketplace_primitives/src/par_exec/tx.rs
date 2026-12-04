@@ -120,7 +120,7 @@ impl Tx {
     ///
     /// Any remainders encountered during errors it sends back
     /// to the job owner after the Tx instance has been created
-    pub fn from_contract(ver: u32, ctr: &JobContract) -> AgentResult<Self> {
+    pub fn from_contract(ver: u32, ctr: &JobContract) -> Self {
         // Employer input represented by TxOptRef
         let ipts = ctr.work().ipts().clone();
 
@@ -133,7 +133,15 @@ impl Tx {
         // Initalize amount spent by a whiteroom resultptr
         // that won consensus given that every winning whiteroom
         // member share the same result.
-        let spent = ctr.spent()?;
+        let Some(spent) = ctr.spent() else {
+            return Self {
+                tid: TxIdentifier::COIN,
+                ver,
+                ipts,
+                opts,
+                timestamp: functions::timestamp(),
+            }
+        };
 
         // If spent is less than work size, send remainder back
         if spent < work_size {
@@ -163,13 +171,13 @@ impl Tx {
         // Add fees to outputs
         opts.push(TxOpt::new(Lock::ACCOUNT(Self::gtt_tid()), fees));
 
-        Ok(Self {
+        Self {
             tid: TxIdentifier::COIN,
             ver,
             ipts,
             opts,
             timestamp: functions::timestamp(),
-        })
+        }
     }
 
     /// New account tokens have no inputs as they are

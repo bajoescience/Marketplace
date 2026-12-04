@@ -900,7 +900,7 @@ mod tests {
         );
         with_chain_write(core, |chain| {
             chain.state().put_opts(&funding_tx);
-            chain.state().voter_list().update_voters(&funding_tx);
+            chain.state().get_mut_voter_list().update_voters(&funding_tx);
         });
     }
 

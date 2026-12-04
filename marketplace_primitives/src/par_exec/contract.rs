@@ -52,7 +52,7 @@ impl Contract {
     /// Contract transactions
     pub fn txs(&self) -> Vec<Tx> {
         match self {
-            Self::JOB(jobctr) => vec![jobctr.get_tx().unwrap()],
+            Self::JOB(jobctr) => vec![jobctr.get_tx()],
             Self::TX(txctr) => txctr.get_txs().clone()
         }
     }
@@ -62,7 +62,6 @@ impl Contract {
         match self {
             Self::JOB(jobctr) => jobctr
                 .get_tx()
-                .unwrap()
                 .opts()
                 .into_iter()
                 .map(|opt| *opt)
