@@ -1,7 +1,5 @@
-use std::format;
-
 use borsh::{BorshDeserialize, BorshSerialize};
-use marketplace_helpers::{functions, objects::{AgentResult, IdHash}};
+use marketplace_helpers::{functions};
 
 use crate::{
     par_exec::Whiteroom, sync_final::{Block, BlockHeader, Proposal, voter::{Voter, validator::ValidatedWR}},

@@ -45,7 +45,7 @@ impl Block {
         let body = BlockBody::genesis();
         
         Block {
-            header: BlockHeader::from_genesis(&body, ),
+            header: BlockHeader::from_genesis(&body),
             body,
         }
     }

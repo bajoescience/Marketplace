@@ -197,7 +197,25 @@ impl Tx {
     // Initialize genesis state for goldcoin
     pub fn genesis() -> Self {
         // Belongs to founder
-        let opts = vec![TxOpt::new(Lock::VOTER(functions::founders()), WU::GDC())];
+        let opts = vec![
+            // Initial coins pinned to vote
+            TxOpt::new(
+                // Voter lock of founders
+                Lock::VOTER(functions::founders()), 
+
+                // Normal lock of founder that
+                WU::GDC()
+            ),
+
+            // Initial default coins that can be spent
+            TxOpt::new(
+                // Voter lock of founders
+                Lock::SIG(functions::founders()), 
+
+                // Normal lock of founder that
+                WU::GDC()
+            ),
+        ];
 
         // This timestamp is a constant
         let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
@@ -214,7 +232,13 @@ impl Tx {
     // Initialize test genesis gdc
     pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
         // Belongs to founder
-        let opts = vec![TxOpt::new(owner.as_voter_lock(), amount)];
+        let opts = vec![
+            // Initial coins pinned to vote
+            TxOpt::new(owner.as_voter_lock(), amount),
+
+            // Initial default coins that can be spent
+            TxOpt::new(owner.as_lock(), amount)  
+        ];
 
         // This timestamp is a constant
         let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
