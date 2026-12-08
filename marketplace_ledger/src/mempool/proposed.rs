@@ -61,8 +61,8 @@ impl ProposedBlock {
                 let ordering = proposer
                     .block()
                     .header()
-                    .total_gdc()
-                    .partial_cmp(&current.block().header().total_gdc())
+                    .worth()
+                    .partial_cmp(&current.block().header().worth())
                     .unwrap();
 
                 if let Ordering::Equal = ordering {

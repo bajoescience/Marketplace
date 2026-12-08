@@ -89,7 +89,7 @@ impl BlockBody {
     }
 
     // Total amount of new gdc coins in block
-    pub fn total(&self) -> WU {
+    pub fn new_gdc(&self) -> WU {
         self.ctrs.iter().map(|ctr| ctr.new_coins()).sum()
     }
 
@@ -107,6 +107,15 @@ impl BlockBody {
     // Get block contracts
     pub fn ctrs(&self) -> &[Contract] {
         &self.ctrs
+    }
+
+    // Get total gdc utxo sum
+    pub fn gdc_utxo_sum(&self) -> WU {
+        self.contents()
+            .map(|ctr| ctr.gdc_opts())
+            .flatten()
+            .map(|opt| opt.amount())
+            .sum()
     }
 }
 
@@ -184,7 +193,7 @@ mod tests {
     fn valid_block() {
         let block = BlockBody::genesis();
 
-        assert_eq!(block.total(), WU::default());
+        assert_eq!(block.new_gdc(), WU::default());
         assert_eq!(block.len(), 1);
     }
 
@@ -217,7 +226,7 @@ mod tests {
 
         assert_eq!(body.ctrs().len(), 0);
         assert_eq!(body.len(), 0);
-        assert_eq!(body.total(), WU::default());
+        assert_eq!(body.new_gdc(), WU::default());
         assert_eq!(body.root(), None);
     }
 
@@ -230,6 +239,26 @@ mod tests {
         assert_eq!(body.ctrs().len(), 1);
         assert!(matches!(body.ctrs()[0], Contract::TX(_)));
         assert!(body.root().is_some());
+    }
+
+    // GDC UTXO totals must exclude non-COIN transaction outputs such as GTT.
+    #[test]
+    fn gdc_utxo_sum_excludes_non_coin_outputs() {
+        let body = BlockBody::genesis();
+        let genesis_contract = match &body.ctrs()[0] {
+            Contract::TX(tx_contract) => tx_contract,
+            _ => panic!("Genesis body must contain a transaction contract"),
+        };
+
+        assert_eq!(
+            body.gdc_utxo_sum(),
+            genesis_contract
+                .get_txs()[0]
+                .opts()
+                .iter()
+                .map(|opt| opt.amount())
+                .sum()
+        );
     }
 
     // The body root should change when its contract list changes.

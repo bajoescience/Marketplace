@@ -120,7 +120,7 @@ impl Tx {
     ///
     /// Any remainders encountered during errors it sends back
     /// to the job owner after the Tx instance has been created
-    pub fn from_contract(ver: u32, ctr: &JobContract) -> AgentResult<Self> {
+    pub fn from_contract(ver: u32, ctr: &JobContract) -> Self {
         // Employer input represented by TxOptRef
         let ipts = ctr.work().ipts().clone();
 
@@ -133,7 +133,15 @@ impl Tx {
         // Initalize amount spent by a whiteroom resultptr
         // that won consensus given that every winning whiteroom
         // member share the same result.
-        let spent = ctr.spent()?;
+        let Some(spent) = ctr.spent() else {
+            return Self {
+                tid: TxIdentifier::COIN,
+                ver,
+                ipts,
+                opts,
+                timestamp: functions::timestamp(),
+            }
+        };
 
         // If spent is less than work size, send remainder back
         if spent < work_size {
@@ -163,13 +171,13 @@ impl Tx {
         // Add fees to outputs
         opts.push(TxOpt::new(Lock::ACCOUNT(Self::gtt_tid()), fees));
 
-        Ok(Self {
+        Self {
             tid: TxIdentifier::COIN,
             ver,
             ipts,
             opts,
             timestamp: functions::timestamp(),
-        })
+        }
     }
 
     /// New account tokens have no inputs as they are
@@ -197,7 +205,25 @@ impl Tx {
     // Initialize genesis state for goldcoin
     pub fn genesis() -> Self {
         // Belongs to founder
-        let opts = vec![TxOpt::new(Lock::VOTER(functions::founders()), WU::GDC())];
+        let opts = vec![
+            // Initial coins pinned to vote
+            TxOpt::new(
+                // Voter lock of founders
+                Lock::VOTER(functions::founders()), 
+
+                // Normal lock of founder that
+                WU::GDC()
+            ),
+
+            // Initial default coins that can be spent
+            TxOpt::new(
+                // Voter lock of founders
+                Lock::SIG(functions::founders()), 
+
+                // Normal lock of founder that
+                WU::GDC()
+            ),
+        ];
 
         // This timestamp is a constant
         let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
@@ -214,7 +240,13 @@ impl Tx {
     // Initialize test genesis gdc
     pub fn test_genesis(owner: &Owner, amount: WU) -> Self {
         // Belongs to founder
-        let opts = vec![TxOpt::new(owner.as_voter_lock(), amount)];
+        let opts = vec![
+            // Initial coins pinned to vote
+            TxOpt::new(owner.as_voter_lock(), amount),
+
+            // Initial default coins that can be spent
+            TxOpt::new(owner.as_lock(), amount)  
+        ];
 
         // This timestamp is a constant
         let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();

@@ -1,10 +1,12 @@
 pub mod job;
 pub mod tx;
+pub mod voter;
 
 use std::vec;
 
 pub use self::job::JobContract;
 pub use self::tx::TxContract;
+pub use self::voter::VoterContract;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_wallet::Owner;
@@ -18,6 +20,7 @@ use crate::{
 pub enum Contract {
     JOB(JobContract),
     TX(TxContract),
+    VOTER(VoterContract)
 }
 
 impl Contract {
@@ -46,34 +49,34 @@ impl Contract {
         match self {
             Self::JOB(jobctr) => jobctr.id(),
             Self::TX(txctr) => txctr.id(),
+            Self::VOTER(voter_ctr) => voter_ctr.id(),
         }
     }
 
     /// Contract transactions
     pub fn txs(&self) -> Vec<Tx> {
         match self {
-            Self::JOB(jobctr) => vec![jobctr.get_tx().unwrap()],
-            Self::TX(txctr) => txctr.get_txs().clone()
+            Self::JOB(jobctr) => vec![jobctr.get_tx()],
+            Self::TX(txctr) => txctr.get_txs().clone(),
+            Self::VOTER(_) => Vec::new(),
         }
     }
 
     /// Contract utxo outputs
     pub fn opts(&self) -> Vec<TxOpt> {
         match self {
-            Self::JOB(jobctr) => jobctr
-                .get_tx()
-                .unwrap()
-                .opts()
-                .into_iter()
-                .map(|opt| *opt)
-                .collect(),
-            Self::TX(txctr) => txctr
-                .get_txs()
-                .iter()
-                .map(|tx| tx.opts().iter())
-                .flatten()
-                .map(|opt| *opt)
-                .collect(),
+            Self::JOB(jobctr) => jobctr.utxos(),
+            Self::TX(txctr) => txctr.all_utxos(),
+            Self::VOTER(_) => Vec::new(),
+        }
+    }
+
+    // Get gdc opts from contract
+    pub fn gdc_opts(&self) -> Vec<TxOpt> {
+        match self {
+            Self::JOB(jobctr) => jobctr.utxos(),
+            Self::TX(txctr) => txctr.gdc_utxos(),
+            Self::VOTER(_) => Vec::new(),
         }
     }
 }
@@ -91,6 +94,7 @@ impl Verify for Contract {
         match self {
             Self::JOB(jobctr) => jobctr.verify(),
             Self::TX(txctr) => txctr.verify(),
+            Self::VOTER(voter_ctr) => voter_ctr.verify(),
         }
     }
 }
@@ -208,6 +212,7 @@ pub mod tests {
         let tx_contract = match contract {
             Contract::TX(tx_contract) => tx_contract,
             Contract::JOB(_) => panic!("Genesis contract must be a transaction contract"),
+            Contract::VOTER(_) => panic!("Genesis contract must be a transaction contract"),
         };
 
         assert_eq!(tx_contract.get_txs().len(), 2);

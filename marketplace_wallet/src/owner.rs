@@ -260,7 +260,10 @@ pub enum Lock {
 
     // Identifies if this lock is owned by a voter
     // and can be used in voting
-    // It single pubkey hash
+    // when a new voter lock is created,
+    // the utxo sent to the voter is automatically pinned
+    // and the utxo cannot be spent until the utxo
+    // is unpinned
     VOTER(ID),
 }
 

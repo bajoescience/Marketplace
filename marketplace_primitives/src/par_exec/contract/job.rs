@@ -100,7 +100,7 @@ impl JobContract {
     }
 
     // Create transactions for results in Contract
-    pub fn get_tx(&self) -> AgentResult<Tx> {
+    pub fn get_tx(&self) -> Tx {
         Tx::from_contract(0, self)
     }
 
@@ -113,19 +113,12 @@ impl JobContract {
     ///
     /// there may be no winning whiteroom result, in that case
     /// method will return Error.
-    pub fn spent(&self) -> AgentResult<WorkSize> {
+    pub fn spent(&self) -> Option<WorkSize> {
         // Ensure jobcontract is in consensus
-        if !self.is_consensus() {
-            return Err(format!(
-                "Err: Job has not reached consensus to get amount spent on job"
-            ));
-        }
-        
         self.output()
             .winners()
             .next()
             .map(|resultptr| resultptr.result().spent())
-            .ok_or(format!("Err: Whiteroom has no winning node"))
     }
 
     // Get auth
@@ -145,6 +138,16 @@ impl JobContract {
         };
 
         lock.unlock(key, &self.id())
+    }
+
+    // Contract utxos
+    pub fn utxos(&self) -> Vec<TxOpt> {
+        self
+            .get_tx()
+            .opts()
+            .into_iter()
+            .map(|opt| *opt)
+            .collect()
     }
 }
 
@@ -253,7 +256,7 @@ impl Verify for JobContract {
 
         // OUTPUTS
         // Ensure that whiteroom has reached consensus
-        if !self.output.is_consensus() {
+        if !self.is_consensus() {
             return Err(format!(
                 "Error: Attempting to finalize invalid Whiteroom Consensus"
             ));
