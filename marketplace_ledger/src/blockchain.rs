@@ -260,6 +260,12 @@ impl<B: Balances> Blockchain<B> {
                     // Store tx opts
                     tx_ref_opts.push((tx, ref_opts.clone()));
 
+                    // Check that tx ipts sum is the same as opts sum
+                    if let Err(e) = state.compare_ipts_and_opts(tx, &ref_opts) {
+                        self.revert_txctr_utxos(tx_ref_opts, &state);
+                        return Err(e);
+                    }
+
                     // Check if txctr owns utxos
                     for (_, utxo) in ref_opts {
                         if let Err(e) = txctr.unlock_utxo(&utxo) {
@@ -330,6 +336,9 @@ impl<B: Balances> Blockchain<B> {
 
                 // Store latest block header
                 metadata.insert("latest", genesis.header().serialize().as_slice())?;
+
+                // We don't need to store the total gdc in existence, it is the sum of the
+                // current chain worth, and the genesis utxo sum
 
                 // Clear all previous indexes if they exist
                 while let Some(_) = indexes.pop_first()? {}
@@ -500,11 +509,17 @@ impl<B: Balances> Blockchain<B> {
         self.latest_header().unwrap().id()
     }
 
-    /// Total goldcoin in chain
-    pub fn total_gdc(&self) -> StdResult<WU> {
+    /// Total chain worth in gdc 
+    /// which means the sum of all new gdc generated in the chain
+    pub fn worth_in_gdc(&self) -> WU {
         let latest_header = self.latest_header().unwrap();
 
-        Ok(latest_header.total_gdc())
+        latest_header.worth()
+    }
+
+    /// Total goldcoin in chain
+    pub fn total_gdc(&self) -> WU {
+        self.worth_in_gdc() + Block::genesis().utxo_sum()
     }
 
     /// Check if a block id belongs to a recent block
@@ -626,6 +641,7 @@ impl<B: Balances> Blockchain<B> {
                 Contract::TX(txctr) => {
                     let _ = self.get_bill_utxos(txctr)?;
                 }
+                _ => {}
             }
 
             // Add ctr to cache after removing utxos
@@ -766,8 +782,12 @@ mod tests {
     use marketplace_helpers::objects::WorkSize;
     use marketplace_primitives::{
         par_exec::{
+            contract::voter::{Voter, VoterContract},
             Bill, ExecuteTime, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr,
-        }, sync_final::{Proposal, Validated, voter::validator::ValidatedWR},
+        },
+        sync_final::{
+            Proposal, Validated, voter::{Voter as SyncVoter, validator::ValidatedWR},
+        },
     };
     use marketplace_wallet::Owner;
     use std::{
@@ -803,7 +823,6 @@ mod tests {
             Some(vec![TxOpt::new(owner.as_voter_lock(), amount)]),
         );
         chain.state().put_opts(&funding);
-        chain.state().get_mut_voter_list().update_voters(&funding);
     }
 
     fn fund_voter(chain: &Blockchain<state::DefaultBalances>, owner: &Owner) {
@@ -1156,8 +1175,53 @@ mod tests {
 
         // Single block is genesis
         let genesis = Block::genesis();
-        assert_eq!(chain.total_gdc()?, WU::GDC());
+        let total_genesis_gdc = WU::GDC() + WU::GDC();
+        assert_eq!(chain.total_gdc(), total_genesis_gdc);
+        assert_eq!(genesis.header().worth(), WU::default());
+        assert_eq!(chain.voter_total(), WU::GDC());
+        assert_eq!(
+            chain.voter_balance(Lock::VOTER(functions::founders()))?,
+            WU::GDC()
+        );
+        assert_eq!(
+            chain.gdc_balance(Lock::SIG(functions::founders())),
+            WU::GDC()
+        );
         assert_eq!(chain.latest_header()?.id(), genesis.id());
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // A validated voter contract is cached and applied when its block is finalized.
+    #[test]
+    fn finalized_voter_contract_unpins_utxo() -> StdResult<()> {
+        let path = test_db("finalized_voter_unpin");
+        let owner = Owner::new_sig();
+        let voter_lock = owner.as_voter_lock();
+        let amount = WU::try_from(22_000).unwrap();
+        let funding = Tx::new(
+            0,
+            TxIdentifier::COIN,
+            None,
+            Some(vec![TxOpt::new(voter_lock, amount)]),
+        );
+        let reference = TxOptRef::new(funding.id(), 0);
+        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        chain.state().put_opts(&funding);
+        let initial_voter_total = chain.voter_total();
+
+        let unpin = Contract::VOTER(VoterContract::new(
+            Voter { ipt: reference },
+            &owner,
+        ));
+        let block = Block::new(&chain.latest_header()?, BlockBody::new(vec![unpin]));
+        chain.validate_block(&block, &Jobs::new())?;
+        chain.update_state_with_block(&block)?;
+
+        assert_eq!(chain.voter_total(), initial_voter_total - amount);
+        assert_eq!(chain.gdc_balance(voter_lock), amount);
+        assert!(!chain.state().get_voter_list().is_pinned(reference));
 
         fs::remove_file(path)?;
         Ok(())
@@ -1254,8 +1318,23 @@ mod tests {
                 State::<state::DefaultBalances>::new(),
                 Block::test_genesis(&owner),
             )?;
-            let owner_amount = WU::GDC() - recipient_amount;
-            let contract = ctr(&owner, &recipient);
+            let funding_tx = Contract::test_genesis(&owner).txs().remove(0);
+            let input_ref = TxOptRef::new(funding_tx.id(), 1);
+            let input_amount = funding_tx.opts()[1].amount();
+            let owner_amount = input_amount - recipient_amount;
+            let bill = Bill::new(vec![Tx::new(
+                0,
+                TxIdentifier::COIN,
+                Some(vec![input_ref]),
+                Some(vec![
+                    TxOpt::new(recipient.as_lock(), recipient_amount),
+                    TxOpt::new(owner.as_lock(), owner_amount),
+                ]),
+            )]);
+            let bill_id = bill.id();
+            let mut tx_contract = TxContract::new(bill);
+            tx_contract.add_auth(owner.as_lock(), owner.sign(&bill_id));
+            let contract = Contract::TX(tx_contract);
             let block = Block::new(
                 &candidate.latest_header()?,
                 BlockBody::new(vec![contract.clone()]),
@@ -1267,7 +1346,7 @@ mod tests {
             if subusers >= threshold
                 && candidate.get_subusers(proposal.voter())? >= 1
             {
-                candidate.add_ctrs(vec![contract.clone()]);
+                candidate.validate_block(proposal.block(), &Jobs::new())?;
                 let mut validators = Whiteroom::<ValidatedWR, 33>::new();
                 validators
                     .add_member(ValidatedWR { validated, subusers })

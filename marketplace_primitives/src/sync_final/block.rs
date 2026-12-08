@@ -95,12 +95,17 @@ impl Block {
 
     // Total gdc in chain after block is added
     pub fn total_gdc(&self) -> [u8; 16] {
-        self.header().total_gdc().inner().to_be_bytes()
+        self.header().worth().inner().to_be_bytes()
+    }
+
+    // Total utxo sum
+    pub fn utxo_sum(&self) -> WU {
+        self.body().gdc_utxo_sum()
     }
 
     // Get amount of gdc in block
     pub fn new_gdc(&self) -> [u8; 16] {
-        self.body.total().inner().to_be_bytes()
+        self.body.new_gdc().inner().to_be_bytes()
     }
 
     /// Get block number
@@ -142,7 +147,10 @@ mod tests {
     pub fn genesis_gdc() {
         let genesis = Block::genesis();
 
-        assert_eq!(genesis.header().total_gdc(), WU::GDC());
+        assert_eq!(
+            genesis.header().worth(),
+            WU::default()
+        );
     }
 
     // A newly constructed block should expose its previous-header linkage and body.

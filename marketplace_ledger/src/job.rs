@@ -48,6 +48,9 @@ impl Jobs {
                 .remove(&ctr_id)
                 .expect("Illegal: Jobcontract not found in jobs yet it exists as finalized");
 
+            // Ensure sum of ipts is the same as sum of opts
+            
+
             ctrs.push(Contract::JOB(jobctr))
         }
 

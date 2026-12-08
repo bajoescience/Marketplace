@@ -16,8 +16,9 @@ pub struct BlockHeader {
     // Previous block ID
     prev: ID,
 
-    // Total amount of gdc in chain
-    total_gdc: WU,
+    // Total woth of gdc in chain
+    // given by sum of gdc mined by the network
+    worth: WU,
 
     // VRF threshold
     vrf_t: VRF_T,
@@ -32,7 +33,7 @@ impl BlockHeader {
             prev: [0u8; 32],
 
             // Amount of new gdc
-            total_gdc: GENESIS_AMOUNT * WU::try_from(2).unwrap(),
+            worth: WU::default(),
 
             // Max 255 bit number which means a
             // whiteroom selection probability of 1
@@ -47,7 +48,7 @@ impl BlockHeader {
             index: prev_header.index() + 1,
             ctr_merkle_root: body.root(),
             prev: prev_header.id(),
-            total_gdc: body.total() + prev_header.total_gdc,
+            worth: body.new_gdc() + prev_header.worth,
 
             // Calculate new VRF threshold
             // as described in whitepaper.
@@ -64,8 +65,8 @@ impl BlockHeader {
     }
 
     // Get total amount of gdc in blockchain
-    pub fn total_gdc(&self) -> WU {
-        self.total_gdc
+    pub fn worth(&self) -> WU {
+        self.worth
     }
 
     // Get VRF threshold for current epoch
@@ -104,7 +105,7 @@ mod tests {
 
         assert_eq!(header.index(), 0);
         assert_eq!(header.prev(), [0u8; 32]);
-        assert_eq!(header.total_gdc(), WU::GDC());
+        assert_eq!(header.worth(), WU::GDC() + WU::GDC());
         assert_eq!(header.vrf_t(), [255u8; 32]);
     }
 
@@ -118,7 +119,7 @@ mod tests {
 
         assert_eq!(header.index(), previous.index() + 1);
         assert_eq!(header.prev(), previous.id());
-        assert_eq!(header.total_gdc(), body.total() + previous.total_gdc());
+        assert_eq!(header.worth(), body.new_gdc() + previous.worth());
         assert_eq!(
             header.vrf_t(),
             functions::get_vrf(body.wr_avg(), previous.vrf_t())

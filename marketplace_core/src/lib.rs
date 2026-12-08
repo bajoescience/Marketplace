@@ -321,7 +321,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         let chain = self.read_from_chain().await;
 
         // Get each transaction inputs from the
-        chain.get_bill_utxos(&txctr)?;
+        let ref_opts = chain.get_bill_utxos(&txctr)?;
 
         // Add TxContract to chain
         chain.add_ctrs(vec![Contract::TX(txctr)]);
@@ -900,7 +900,6 @@ mod tests {
         );
         with_chain_write(core, |chain| {
             chain.state().put_opts(&funding_tx);
-            chain.state().get_mut_voter_list().update_voters(&funding_tx);
         });
     }
 
@@ -1367,7 +1366,11 @@ mod tests {
         let job_contract = JobContract::new_with_auth(work, auth);
         let job_id = job_contract.id();
 
-        assert!(runtime.block_on(core.handle_job(job_contract)).is_ok());
+        let result = runtime.block_on(core.handle_job(job_contract));
+        assert!(
+            result.is_ok(),
+            "valid fully backed job was rejected: {result:?}"
+        );
         assert_eq!(
             with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
             WU::default()
