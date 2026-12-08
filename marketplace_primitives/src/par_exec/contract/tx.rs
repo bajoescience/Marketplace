@@ -2,11 +2,11 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use marketplace_helpers::{functions, objects::{AgentResult, GENESIS_AMOUNT, ID, IdHash, WU}};
+use marketplace_helpers::{functions, objects::{AgentResult, GENESIS_AMOUNT, ID, IdHash}};
 use marketplace_wallet::{Key, Lock, Owner};
 
 use crate::{
-    Verify, par_exec::{Bill, Tx, TxOpt},
+    Verify, par_exec::{Bill, Tx, TxIdentifier, TxOpt},
 };
 
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
@@ -56,6 +56,34 @@ impl TxContract {
             }
             Entry::Occupied(_) => {}
         }
+    }
+
+    // Get all utxos in transactions
+    pub fn all_utxos(&self) -> Vec<TxOpt> {
+        self
+            .get_txs()
+            .iter()
+            .map(|tx| tx.opts().iter())
+            .flatten()
+            .map(|opt| *opt)
+            .collect()
+    }
+
+    // Get all gdc utxos only
+    pub fn gdc_utxos(&self) -> Vec<TxOpt> {
+        self
+            .get_txs()
+            .iter()
+            .filter_map(|tx| {
+                if let TxIdentifier::COIN = tx.tid() {
+                    Some(tx.opts().iter())
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .map(|opt| *opt)
+            .collect()
     }
 }
 
@@ -142,5 +170,28 @@ pub mod tests {
         txctr.add_auth(owner.as_lock(), key);
 
         txctr.verify()
+    }
+
+    // All-UTXO and GDC-only accessors must behave consistently for mixed currency transactions.
+    #[test]
+    fn gdc_utxos_only_include_coin_transactions() {
+        let owner = Owner::new_sig();
+        let coin = Tx::new(
+            0,
+            TxIdentifier::COIN,
+            None,
+            Some(vec![TxOpt::new(owner.as_lock(), WU::try_from(1000).unwrap())]),
+        );
+        let token = Tx::new(
+            0,
+            TxIdentifier::TOKEN(None),
+            None,
+            Some(vec![TxOpt::new(owner.as_lock(), WU::try_from(2000).unwrap())]),
+        );
+        let txctr = TxContract::new(Bill::new(vec![coin, token]));
+
+        assert_eq!(txctr.all_utxos().len(), 2);
+        assert_eq!(txctr.gdc_utxos().len(), 1);
+        assert_eq!(txctr.gdc_utxos()[0].amount(), WU::try_from(1000).unwrap());
     }
 }

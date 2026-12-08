@@ -65,19 +65,17 @@ impl Contract {
     /// Contract utxo outputs
     pub fn opts(&self) -> Vec<TxOpt> {
         match self {
-            Self::JOB(jobctr) => jobctr
-                .get_tx()
-                .opts()
-                .into_iter()
-                .map(|opt| *opt)
-                .collect(),
-            Self::TX(txctr) => txctr
-                .get_txs()
-                .iter()
-                .map(|tx| tx.opts().iter())
-                .flatten()
-                .map(|opt| *opt)
-                .collect(),
+            Self::JOB(jobctr) => jobctr.utxos(),
+            Self::TX(txctr) => txctr.all_utxos(),
+            Self::VOTER(_) => Vec::new(),
+        }
+    }
+
+    // Get gdc opts from contract
+    pub fn gdc_opts(&self) -> Vec<TxOpt> {
+        match self {
+            Self::JOB(jobctr) => jobctr.utxos(),
+            Self::TX(txctr) => txctr.gdc_utxos(),
             Self::VOTER(_) => Vec::new(),
         }
     }

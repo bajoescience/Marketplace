@@ -1,6 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::{
-    functions, objects::{GENESIS_AMOUNT, ID, IdHash, VRF_T, WU},
+    functions, objects::{ID, IdHash, VRF_T, WU},
 };
 
 use crate::sync_final::block::BlockBody;
@@ -105,7 +105,8 @@ mod tests {
 
         assert_eq!(header.index(), 0);
         assert_eq!(header.prev(), [0u8; 32]);
-        assert_eq!(header.worth(), WU::GDC() + WU::GDC());
+        // Genesis worth is zero: genesis UTXOs are reserves, not newly mined GDC.
+        assert_eq!(header.worth(), WU::default());
         assert_eq!(header.vrf_t(), [255u8; 32]);
     }
 

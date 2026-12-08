@@ -32,7 +32,8 @@ mod tests {
         let owner = Owner::new_sig();
         let proposal = Proposal::new(&owner, Block::genesis());
 
-        assert_eq!(proposal.voter().owner(), owner.as_lock());
+        // The proposer voter identity is represented by the owner's voter lock.
+        assert_eq!(proposal.voter().owner(), owner.as_voter_lock());
         assert!(proposal.voter().get_vrf_opt().is_ok());
     }
 }

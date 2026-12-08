@@ -54,35 +54,35 @@ impl<B: Balances> Blockchain<B> {
     /// using the path of the blockchain database file
     /// This is used in the initialization
     /// of the Marketplace State
-    pub fn init(path: impl AsRef<Path>, mut state: State<B>) -> StdResult<Self> {
+    pub fn init(path: impl AsRef<Path>, state: State<B>) -> StdResult<Self> {
         // Initialize blockchain database
         let db = Database::create(path)?;
 
         let genesis = Block::genesis();
 
-        Self::init_tables(&db, &mut state, genesis)?;
-
         let blockchain = Self {
             db: RwLock::new(db),
             state: Mutex::new(state),
             cache: Mutex::new(HashMap::new()),
         };
+
+        blockchain.init_tables(genesis)?;
 
         Ok(blockchain)
     }
 
     /// Blockchain test database
-    pub fn test(path: impl AsRef<Path>, mut state: State<B>, genesis: Block) -> StdResult<Self> {
+    pub fn test(path: impl AsRef<Path>, state: State<B>, genesis: Block) -> StdResult<Self> {
         // Initialize blockchain database
         let db = Database::create(path)?;
-
-        Self::init_tables(&db, &mut state, genesis)?;
 
         let blockchain = Self {
             db: RwLock::new(db),
             state: Mutex::new(state),
             cache: Mutex::new(HashMap::new()),
         };
+
+        blockchain.init_tables(genesis)?;
 
         Ok(blockchain)
     }
@@ -102,7 +102,7 @@ impl<B: Balances> Blockchain<B> {
         self.state.lock().unwrap()
     }
 
-    /// Intearct with cache by locking it
+    /// Interact with cache by locking it
     pub fn cache(&self) -> MutexGuard<'_, HashMap<ID, Contract>> {
         self.cache.lock().unwrap()
     }
@@ -299,11 +299,15 @@ impl<B: Balances> Blockchain<B> {
 // Getter methods for database
 impl<B: Balances> Blockchain<B> {
     // Initialize blockchain database tables
-    pub fn init_tables(db: &Database, state: &mut State<B>, genesis: Block) -> StdResult<()> {
+    pub fn init_tables(&self, genesis: Block) -> StdResult<()> {
+        let db = self.db_write();
+
         // Update state with genesis block
         for ctr in genesis.ctrs() {
-            state.update_state_with_ctr(ctr)
-                .expect("Unable to initialize state with genesis block")
+            {
+                self.state().update_state_with_ctr(ctr)
+                    .expect("Unable to initialize state with genesis block")
+            }
         }
 
         let write_txn = db.begin_write()?;
@@ -387,10 +391,27 @@ impl<B: Balances> Blockchain<B> {
                     // Update state with blockinfo block
                     if let Some(block) = blockinfo.block() {
                         // validate block using prev header
-
                         for ctr in block.ctrs() {
-                            state.update_state_with_ctr(ctr)
-                                .expect("Unable to initialize state")
+                            // Remove contract ipts from state
+                            match ctr {
+                                Contract::JOB(jobctr) => {
+                                    let Ok(_) = self.get_workptr_utxos(jobctr) else {
+                                        panic!("Error Corrupt DB: Invalid Job contract")
+                                    };
+                                },
+                                Contract::TX(txctr) => {
+                                    let Ok(_) = self.get_bill_utxos(txctr) else {
+                                        panic!("Error Corrupt DB: Invalid Tx contract")
+                                    };
+                                },
+                                _ => ()
+                            }
+
+                            // Add contract opts to state
+                            {
+                                self.state().update_state_with_ctr(ctr)
+                                    .expect("Unable to initialize state")
+                            }
                         }
                     }
 

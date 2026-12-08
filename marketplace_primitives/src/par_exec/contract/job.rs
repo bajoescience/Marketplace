@@ -139,6 +139,16 @@ impl JobContract {
 
         lock.unlock(key, &self.id())
     }
+
+    // Contract utxos
+    pub fn utxos(&self) -> Vec<TxOpt> {
+        self
+            .get_tx()
+            .opts()
+            .into_iter()
+            .map(|opt| *opt)
+            .collect()
+    }
 }
 
 // Setter methods
