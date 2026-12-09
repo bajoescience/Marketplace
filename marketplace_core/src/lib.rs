@@ -497,7 +497,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     /// if the current node is chosen as a block proposer
     async fn propose_block(&self) -> Option<Proposal> {
         let block = {
-            self.read_from_chain().await.new_block()
+            self.read_from_chain().await.new_block(&self.owner)
         };
 
         // Attempt proposal to
