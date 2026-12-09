@@ -321,7 +321,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         let chain = self.read_from_chain().await;
 
         // Get each transaction inputs from the
-        let ref_opts = chain.get_bill_utxos(&txctr)?;
+        chain.get_bill_utxos(&txctr)?;
 
         // Add TxContract to chain
         chain.add_ctrs(vec![Contract::TX(txctr)]);

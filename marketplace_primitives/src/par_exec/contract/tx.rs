@@ -6,7 +6,7 @@ use marketplace_helpers::{functions, objects::{AgentResult, GENESIS_AMOUNT, ID, 
 use marketplace_wallet::{Key, Lock, Owner};
 
 use crate::{
-    Verify, par_exec::{Bill, Tx, TxIdentifier, TxOpt},
+    Verify, par_exec::{Bill, Tx, TxIdentifier, TxOpt, TxOptRef},
 };
 
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
@@ -84,6 +84,39 @@ impl TxContract {
             .flatten()
             .map(|opt| *opt)
             .collect()
+    }
+
+    // Get tx fees
+    pub fn gdc_tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+        let mut fees: HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> = HashMap::new();
+
+        // Get txopts grouped by Tx identifier
+        for tx in self.get_txs() {
+            // Store fee utxos
+            let mut utxos = Vec::new();
+
+            for (i, opt) in tx.opts().iter().enumerate() {
+                if let Lock::FEES = opt.lock() {
+                    let ipt = TxOptRef::new(tx.id(), i);
+
+                    utxos.push((ipt, opt.clone()));
+                }
+            }
+
+            match fees.entry(tx.tid().id()) {
+                Entry::Occupied(mut entry) => {
+                    entry
+                        .get_mut()
+                        .1
+                        .extend_from_slice(&utxos);
+                },
+                Entry::Vacant(entry) => {
+                    entry.insert((tx.tid().clone(), utxos));
+                },
+            }
+        }
+
+        fees
     }
 }
 

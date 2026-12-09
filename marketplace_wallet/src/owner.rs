@@ -265,6 +265,11 @@ pub enum Lock {
     // and the utxo cannot be spent until the utxo
     // is unpinned
     VOTER(ID),
+
+    // Lock type to hold transaction Fees
+    // which can then be accessed by the last ransaction in a block that
+    // claims all transaction fees
+    FEES
 }
 
 fn unlock(msg_id: &[u8], pubkey_hash: &[u8], sig: &[u8], pubkey: &[u8]) -> AgentResult<()> {
@@ -303,7 +308,8 @@ impl Lock {
             },
             (Self::VOTER(pubkey_hash), Key::SIG(sig, pubkey)) => {
                 unlock(msg_id, pubkey_hash, sig, pubkey)
-            }
+            },
+            (Self::FEES, Key::FEES) => Ok(()),
             _ => Err(format!("Error: Unsupported Lock and Key combinations")),
         }
     }
@@ -324,6 +330,9 @@ pub enum Key {
     SIG([u8; SIGNATURE_LENGTH], ID),
 
     ACCOUNT,
+
+    // Fees key
+    FEES
 }
 
 // TODO: Whiteroom Signature

@@ -2,9 +2,9 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::objects::{CONTRACT_WHITEROOM_SIZE, ID, WU};
 use marketplace_wallet::Owner;
 use rs_merkle::{MerkleTree, algorithms::Sha256};
-use std::vec;
+use std::{collections::HashMap, vec};
 
-use crate::par_exec::Contract;
+use crate::par_exec::{Contract, TxIdentifier, TxOpt, TxOptRef};
 
 #[derive(Debug, Clone, BorshSerialize, BorshDeserialize)]
 pub struct BlockBody {
@@ -90,7 +90,19 @@ impl BlockBody {
 
     // Total amount of new gdc coins in block
     pub fn new_gdc(&self) -> WU {
-        self.ctrs.iter().map(|ctr| ctr.new_coins()).sum()
+        self.ctrs
+            .iter()
+            .map(|ctr| ctr.new_coins())
+            .sum()
+    }
+
+    // Get all transaction fees
+    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+        self.ctrs
+            .iter()
+            .map(|ctr| ctr.tx_fees())
+            .flatten()
+            .collect()
     }
 
     // The id of the block is the merkle root hash

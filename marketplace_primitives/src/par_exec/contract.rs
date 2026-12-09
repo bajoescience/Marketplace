@@ -2,7 +2,7 @@ pub mod job;
 pub mod tx;
 pub mod voter;
 
-use std::vec;
+use std::{collections::HashMap, vec};
 
 pub use self::job::JobContract;
 pub use self::tx::TxContract;
@@ -12,7 +12,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_wallet::Owner;
 
 use crate::{
-    Verify, helpers::objects::{AgentResult, ID, WU}, par_exec::{Tx, TxOpt},
+    Verify, helpers::objects::{AgentResult, ID, WU}, par_exec::{Tx, TxIdentifier, TxOpt, TxOptRef},
 };
 
 // Contract type for a job
@@ -39,6 +39,15 @@ impl Contract {
             jobctr.new_gdc()
         } else {
             WU::default()
+        }
+    }
+
+    // Get transaction fees
+    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+        match self {
+            Self::JOB(jobctr) => jobctr.tx_fees(),
+            Self::TX(txctr) => txctr.gdc_tx_fees(),
+            _ => HashMap::new(),
         }
     }
 }

@@ -6,9 +6,9 @@ use borsh::{BorshDeserialize, BorshSerialize};
 pub use header::BlockHeader;
 use marketplace_helpers::objects::{AgentResult, ID, IdHash, WU};
 use marketplace_wallet::Owner;
-use std::format;
+use std::{collections::HashMap, format, vec};
 
-use crate::par_exec::Contract;
+use crate::par_exec::{Bill, Contract, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef};
 
 /// # Block
 ///
@@ -32,6 +32,46 @@ impl Block {
         let header = BlockHeader::new(prev_blk_hdr, &body);
 
         Self { header, body }
+    }
+
+    /// Create a new block with transaction collecting fees
+    /// 
+    /// We append a Transaction to the end of the block collecting all 
+    /// the transaction fees.
+    pub fn new_with_fee_tx(prev_blk_hdr: &BlockHeader, body: BlockBody, owner: &Owner) -> Self {
+        // Get block header
+        let mut block = Block::new(prev_blk_hdr, body);
+
+        // Store fees tx for every token type
+        let mut fee_txs = Vec::new();
+
+        // Get all transaction fees
+        for (tid, fees) in block.tx_fees().into_values() {
+            // Fee tx opt
+            let fee_sum: WU = fees.iter()
+                .map(|(_, utxo)| utxo.amount())
+                .sum();
+
+            let fee_tx_opt = TxOpt::new(owner.as_lock(), fee_sum);
+ 
+
+            // Create a tx ipt from fees
+            let ipts: Vec<_> = fees.into_iter()
+                .map(|(ipt, _)| ipt)
+                .collect();
+
+            fee_txs.push(
+                Tx::new(0, tid, Some(ipts), Some(vec![fee_tx_opt]))
+            );
+        }
+
+        // Fee contract containing all txs fees
+        // should be added to the ned of the block
+        let fee_ctr = TxContract::new(Bill::new(fee_txs));
+
+        block.add_contract(Contract::TX(fee_ctr));
+
+        block
     }
 
     /// Create a new empty block
@@ -108,6 +148,11 @@ impl Block {
         self.body.new_gdc().inner().to_be_bytes()
     }
 
+    // Get all tx fees in block
+    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+        self.body.tx_fees()
+    }
+
     /// Get block number
     pub fn index(&self) -> u64 {
         self.header().index()
@@ -115,7 +160,11 @@ impl Block {
 }
 
 // Setter methods
-impl Block {}
+impl Block {
+    pub fn add_contract(&mut self, ctr: Contract) {
+        self.body.add_ctr(ctr);
+    }
+}
 
 // Validation
 impl Block {
