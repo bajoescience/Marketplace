@@ -11,7 +11,7 @@ use marketplace_helpers::{
 use marketplace_wallet::{Key, Lock, crypto::Crypto};
 
 use crate::{
-    Verify, par_exec::{ResultPtr, Tx, TxOpt, Whiteroom, WorkPtr}, sync_final::BlockHeader,
+    Verify, par_exec::{ResultPtr, Tx, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr}, sync_final::BlockHeader,
 };
 
 /// Maximum whiteroom Size
@@ -148,6 +148,25 @@ impl JobContract {
             .into_iter()
             .map(|opt| *opt)
             .collect()
+    }
+
+    // Get tx fees
+    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+        let mut fees = HashMap::new();
+        let mut utxos = Vec::new();
+
+        let tx = self.get_tx();
+
+        for (i, opt) in tx.opts().iter().enumerate() {
+            if let Lock::FEES = opt.lock() {
+                let ipt = TxOptRef::new(tx.id(), i);
+                utxos.push((ipt, opt.clone()));
+            }
+        }
+
+        fees.insert(tx.tid().id(), (tx.tid().clone(), utxos));
+
+        fees
     }
 }
 
@@ -431,6 +450,16 @@ pub mod tests {
         assert_eq!(contract.blk_hdr().id(), block_header.id());
         assert!(contract.output().members().next().is_none());
         assert!(contract.first_result().is_none());
+    }
+
+    // A job with no winning results should not mint GDC or underflow during calculation.
+    #[test]
+    fn new_gdc_is_zero_when_job_has_no_winners() {
+        let owner = Owner::new_sig();
+        let work_ptr = workptr(&owner, blk_hdr());
+        let contract = JobContract::new(work_ptr);
+
+        assert_eq!(contract.new_gdc(), WU::default());
     }
 
     // Job block-header matching should accept the referenced header only.

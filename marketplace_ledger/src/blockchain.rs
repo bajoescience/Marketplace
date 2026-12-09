@@ -29,7 +29,7 @@ const INDEXES: TableDefinition<Epoch, &[u8]> = TableDefinition::new("indexes");
 /// total goldcoin in chain ("gdc": [u8; 16])
 const METADATA: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata");
 
-use marketplace_wallet::{Lock, voting};
+use marketplace_wallet::{Lock, Owner, voting};
 
 use crate::{Balances, Jobs, State};
 
@@ -130,14 +130,16 @@ impl<B: Balances> Blockchain<B> {
     }
 
     /// Return a new block to be proposed to the network
-    pub fn new_block(&self) -> Block {
+    /// 
+    /// The fee owner claims all the transaction fees in the block
+    pub fn new_block(&self, fee_owner: &Owner) -> Block {
         let blockbody = self.get_block_body();
 
         // Get latest block in chain which acts as new block's prev block
         let prev_hdr = self.latest_header().expect("Unable to get latest header");
 
         // Return new block
-        Block::new(&prev_hdr, blockbody)
+        Block::new_with_fee_tx(&prev_hdr, blockbody, fee_owner)
     }
 
     /// Remove contract from cache if it exists
@@ -1290,13 +1292,18 @@ mod tests {
 
         assert!(chain.cache().get(&id).is_some());
 
-        let block = chain.new_block();
+        // The fee owner argument now identifies the account that receives block fees.
+        let fee_owner = Owner::new_sig();
+        let block = chain.new_block(&fee_owner);
 
         assert_eq!(block.index(), 1);
         assert_eq!(block.header().prev(), Block::genesis().id());
-        assert_eq!(block.ctrs().len(), 1);
+        // A cached contract plus the automatically appended fee contract should be in the block.
+        assert_eq!(block.ctrs().len(), 2);
+        assert_eq!(block.ctrs()[0].id(), id);
         assert!(chain.cache().get(&id).is_none());
-        assert!(chain.new_block().ctrs().is_empty());
+        // Even an empty block body receives a fee transaction contract.
+        assert_eq!(chain.new_block(&fee_owner).ctrs().len(), 1);
 
         fs::remove_file(path)?;
         Ok(())
