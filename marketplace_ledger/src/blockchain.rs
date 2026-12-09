@@ -21,7 +21,7 @@ const BLOCKS: TableDefinition<Epoch, &[u8]> = TableDefinition::new("blocks");
 
 /// Store each block index so as to get block id of corresponding epoch
 ///
-/// index -> block_id
+/// index -> block_header
 const INDEXES: TableDefinition<Epoch, &[u8]> = TableDefinition::new("indexes");
 
 /// Store metadata for the blockcjain for example:
@@ -321,7 +321,7 @@ impl<B: Balances> Blockchain<B> {
             let blocks = write_txn.open_table(BLOCKS)?;
 
             // Open Index table
-            //  Store index -> Block id
+            //  Store index -> Block Header
             let mut indexes = write_txn.open_table(INDEXES)?;
 
             // Open metadata table
@@ -350,7 +350,7 @@ impl<B: Balances> Blockchain<B> {
                 while let Some(_) = indexes.pop_first()? {}
 
                 // Add genesis data to index
-                indexes.insert(0, genesis.id().as_slice())?;
+                indexes.insert(0, genesis.header().serialize().as_slice())?;
             } else {
                 metadata.insert("genesis", genesis.serialize().as_slice())?;
 
@@ -358,14 +358,14 @@ impl<B: Balances> Blockchain<B> {
                 
                 // Update state with blocks
                 for entry in indexes.iter()? {
-                    let (index, header_id) = entry?;
+                    let (index, header) = entry?;
 
-                    let header_id: ID = header_id.value().try_into()?;
+                    let header = BlockHeader::from_bytes(header.value())?;
                     let index = index.value();
 
                     // Ensure genesis header in metadata matches with first header in index
                     if index == 0 {
-                        if prev_header.id() != header_id {
+                        if prev_header.id() != header.id() {
                             panic!("Error Corrupt DB: Genesis header in metadata does not match chain")
                         }
 
@@ -381,7 +381,7 @@ impl<B: Balances> Blockchain<B> {
                     // Ensure block info header matches indexes header
                     let current_header = blockinfo.header().unwrap();
 
-                    if current_header.id() != header_id {
+                    if current_header.id() != header.id() {
                         panic!("Error Corrupt DB: Blockinfo block does not match indexes block")
                     }
 
@@ -516,10 +516,10 @@ impl<B: Balances> Blockchain<B> {
 
         // If header id could not be found or the id in the indexes table does not match
         // the header id, then false is returned
-        if let Some(id) = indexes.get(header.index())? {
-            let id: ID = id.value().try_into()?;
+        if let Some(stored_header) = indexes.get(header.index())? {
+            let stored_header = BlockHeader::from_bytes(stored_header.value())?;
 
-            if header.id() == id {
+            if header.id() == stored_header.id() {
                 return Ok(true);
             }
         }
@@ -605,7 +605,7 @@ impl<B: Balances> Blockchain<B> {
             // latest block
             let mut indexes = write_txn.open_table(INDEXES)?;
 
-            indexes.insert(index, header.id().as_slice())?;
+            indexes.insert(index, header.serialize().as_slice())?;
 
             // Update blocks with block info data
             let mut blocks = write_txn.open_table(BLOCKS)?;
@@ -1411,6 +1411,18 @@ mod tests {
         chain.publish_blockinfo(info, &Jobs::new())?;
         let block_id = proposal.block().id();
 
+        // The indexes table now stores serialized block headers, not raw block IDs.
+        let stored_header = {
+            let read = chain.db_read();
+            let txn = read.begin_read()?;
+            let indexes = txn.open_table(INDEXES)?;
+            let bytes = indexes
+                .get(1)?
+                .expect("published block should have an index-table entry");
+            BlockHeader::from_bytes(bytes.value())?
+        };
+        assert_eq!(stored_header.id(), block_id);
+
         assert_eq!(chain.len(), 2);
         let latest = chain.latest_header()?;
         assert!(chain.is_block(&latest)?);
@@ -1496,7 +1508,8 @@ mod tests {
         for _ in 1..=3 {
             let block = Block::empty(&previous_header);
             expected_ids.push(block.id());
-            previous_header = *block.header();
+            let block_header = *block.header();
+            previous_header = block_header;
             let proposal = Proposal::new(&owner, block);
             let validated = Validated::new(&owner, *proposal.block().header());
             let subusers = chain.get_subusers(validated.voter())?;
@@ -1508,6 +1521,18 @@ mod tests {
                 BlockInfo::new(Some(proposal), validators),
                 &Jobs::new(),
             )?;
+
+            // Sequential writes must also store the full header in the indexes table.
+            let stored_header = {
+                let read = chain.db_read();
+                let txn = read.begin_read()?;
+                let indexes = txn.open_table(INDEXES)?;
+                let bytes = indexes
+                    .get(block_header.index())?
+                    .expect("each sequential block should have an index-table entry");
+                BlockHeader::from_bytes(bytes.value())?
+            };
+            assert_eq!(stored_header.index(), block_header.index());
         }
 
         assert_eq!(chain.len(), 4);
