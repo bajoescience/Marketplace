@@ -382,8 +382,15 @@ mod tests {
     }
 
     // Concurrent requests to one peer must receive the response matching each request ID.
-    #[tokio::test]
-    async fn concurrent_requests_receive_correlated_responses() -> StdResult<()> {
+    #[test]
+    fn concurrent_requests_receive_correlated_responses() -> StdResult<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(16 * 1024 * 1024)
+            .enable_all()
+            .build()?;
+
+        runtime.block_on(async {
         let mut requester = MarketplaceNetwork::new("0", None)?;
         let mut responder = MarketplaceNetwork::new("0", None)?;
 
@@ -421,7 +428,7 @@ mod tests {
         });
         let second_request = tokio::spawn(async move {
             second_request_handle
-                .request(responder_peer.to_bytes(), NetworkRequest::GetProposal([42; 32]))
+                .request(responder_peer.to_bytes(), NetworkRequest::GetBlock([42; 32]))
                 .await
         });
 
@@ -441,7 +448,7 @@ mod tests {
         for (request, request_id) in requests.into_iter().rev() {
             let response = match request {
                 NetworkRequest::GetBlockInfo(7) => NetworkResponse::BlockInfo(None),
-                NetworkRequest::GetProposal(id) if id == [42; 32] => NetworkResponse::NotFound,
+                NetworkRequest::GetBlock(id) if id == [42; 32] => NetworkResponse::NotFound,
                 other => panic!("unexpected request: {other:?}"),
             };
             responder_handle.respond(response, request_id).await?;
@@ -466,6 +473,7 @@ mod tests {
         let _ = requester_task.await;
         let _ = responder_task.await;
         Ok(())
+        })
     }
 
     // A failed outbound request must resolve the pending caller with the error response.

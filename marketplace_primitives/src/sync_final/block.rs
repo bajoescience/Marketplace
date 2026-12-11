@@ -38,15 +38,12 @@ impl Block {
     /// 
     /// We append a Transaction to the end of the block collecting all 
     /// the transaction fees.
-    pub fn new_with_fee_tx(prev_blk_hdr: &BlockHeader, body: BlockBody, owner: &Owner) -> Self {
-        // Get block header
-        let mut block = Block::new(prev_blk_hdr, body);
-
+    pub fn new_with_fee_tx(prev_blk_hdr: &BlockHeader, mut body: BlockBody, owner: &Owner) -> Self {
         // Store fees tx for every token type
         let mut fee_txs = Vec::new();
 
         // Get all transaction fees
-        for (tid, fees) in block.tx_fees().into_values() {
+        for (tid, fees) in body.tx_fees().into_values() {
             // Fee tx opt
             let fee_sum: WU = fees.iter()
                 .map(|(_, utxo)| utxo.amount())
@@ -69,9 +66,12 @@ impl Block {
         // should be added to the ned of the block
         let fee_ctr = TxContract::new(Bill::new(fee_txs));
 
-        block.add_contract(Contract::TX(fee_ctr));
+        body.add_ctr(Contract::TX(fee_ctr));
 
-        block
+        Self {
+            header: BlockHeader::new(prev_blk_hdr, &body),
+            body
+        }
     }
 
     /// Create a new empty block
@@ -121,6 +121,11 @@ impl Block {
     // Fetch contracts in block
     pub fn ctrs(&self) -> &[Contract] {
         self.body.ctrs()
+    }
+
+    /// Check if block is empty
+    pub fn is_empty(&self) -> bool {
+        self.body().is_empty()
     }
 
     /// Block iterator for ctrs

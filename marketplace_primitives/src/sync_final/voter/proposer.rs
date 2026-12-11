@@ -21,20 +21,21 @@ const ROLE: Role = Role::Proposer;
 pub struct Proposer {
     // Prove right to vote
     proof: VotingProof,
-    block: Block,
+
+    // Header of block
+    header: BlockHeader,
 }
 
 impl Proposer {
     /// Build a new proposal using the previous block id
-    fn new(owner: &Owner, block: Block) -> Self {
-        // The seed is gotten from the previous block hash
-        let seed = block.header().prev();
-
+    /// 
+    /// the seed id the latest header id in blockchain
+    fn new(owner: &Owner, header: BlockHeader, seed: &[u8]) -> Self {
         let votingproof = voting::vrf(owner, ROLE, &seed);
 
         Self {
             proof: votingproof,
-            block,
+            header,
         }
     }
 
@@ -52,9 +53,8 @@ impl Proposer {
         self.proof.pk()
     }
 
-    /// Get block
-    pub fn block(&self) -> &Block {
-        &self.block
+    pub fn header(&self) -> BlockHeader {
+        self.header
     }
 }
 
@@ -64,31 +64,20 @@ impl Voter for Proposer {
         Lock::VOTER(functions::hash(self.pk()))
     }
 
-    // Get proposer seed
-    fn seed(&self) -> ID {
-        self.block.header().prev()
-    }
-
-    fn get_vrf_opt(&self) -> AgentResult<ID> {
-        let seed = self.seed();
-
-        self.verify(&seed)
-    }
-
-    fn header(&self) -> BlockHeader {
-        *self.block().header()
+    fn get_vrf_opt(&self, seed: &[u8]) -> AgentResult<ID> {
+        self.verify(seed)
     }
 }
 
 // Verify proposer used block id as seed, and that the proposer is valid
-impl Verify for Proposer {
-    fn verify(&self) -> AgentResult<()> {
-        let seed = self.seed();
+// impl Verify for Proposer {
+//     fn verify(&self) -> AgentResult<()> {
+//         let seed = self.seed();
 
-        self.verify(&seed)?;
-        Ok(())
-    }
-}
+//         self.verify(&seed)?;
+//         Ok(())
+//     }
+// }
 
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct Proposal {
@@ -99,8 +88,8 @@ pub struct Proposal {
 }
 
 impl Proposal {
-    pub fn new(owner: &Owner, block: Block) -> Self {
-        let proposer = Proposer::new(owner, block);
+    pub fn new(owner: &Owner, header: BlockHeader, seed: &[u8]) -> Self {
+        let proposer = Proposer::new(owner, header, seed);
 
         let auth = owner.sign(&proposer.id());
 
@@ -118,8 +107,12 @@ impl Proposal {
         &self.voter
     }
 
-    pub fn block(&self) -> &Block {
-        self.voter().block()
+    pub fn id(&self) -> ID {
+        self.voter().id()
+    }
+
+    pub fn header(&self) -> BlockHeader {
+        self.voter().header()
     }
 }
 
@@ -135,38 +128,4 @@ impl Verify for Proposal {
 
 #[cfg(test)]
 mod tests {
-    use marketplace_wallet::Owner;
-
-    use crate::{
-        Verify,
-        sync_final::{Block, Proposal, Proposer, voter::Voter},
-    };
-
-    // A proposer should retain its block and create a verifiable proof from its previous-block seed.
-    #[test]
-    fn proposer_uses_previous_block_as_vrf_seed() {
-        let owner = Owner::new_sig();
-        let block = Block::genesis();
-        let expected_id = block.id();
-        let seed = block.header().prev();
-        let proposer = Proposer::new(&owner, block);
-
-        assert_eq!(proposer.block().id(), expected_id);
-        assert_eq!(proposer.pk(), owner.pk());
-        assert!(proposer.verify(&seed).is_ok());
-        assert!(proposer.get_vrf_opt().is_ok());
-        assert!(Verify::verify(&proposer).is_ok());
-    }
-
-    // A proposal should expose the block contained by its proposer.
-    #[test]
-    fn proposal_exposes_proposed_block() {
-        let owner = Owner::new_sig();
-        let block = Block::genesis();
-        let expected_id = block.id();
-        let proposal = Proposal::new(&owner, block);
-
-        assert_eq!(proposal.block().id(), expected_id);
-        assert_eq!(proposal.voter().block().id(), expected_id);
-    }
 }

@@ -208,7 +208,11 @@ impl JobContract {
             .map(|resptr| resptr.result().spent().into())
             .sum();
 
-        wr_pay_sum - self.work.work_size().into()
+        if wr_pay_sum < self.work.work_size().into() {
+            WU::default()
+        } else {
+            wr_pay_sum - self.work.work_size().into()
+        }
     }
 
     /// Before attempting to validate a result
