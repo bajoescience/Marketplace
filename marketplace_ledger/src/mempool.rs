@@ -8,7 +8,7 @@ use std::{cmp::Ordering};
 use tokio::sync::{Notify, RwLock, RwLockReadGuard};
 
 use marketplace_primitives::{
-    par_exec::Whiteroom, sync_final::{Proposal, Proposer, blockinfo::BlockInfo, voter::{Voter, validator::ValidatedWR}},
+    par_exec::Whiteroom, sync_final::{Block, BlockHeader, Proposal, Proposer, blockinfo::BlockInfo, voter::validator::ValidatedWR},
 };
 
 use marketplace_helpers::{
@@ -37,17 +37,17 @@ impl SyncLists {
     }
 
     fn clear_validators(&mut self) {
-        let mut new_validators = Whiteroom::new();
+        let new_validators = Whiteroom::new();
 
-        if let Some(proposal) = self.proposed.proposal() {
-            // For each member, if the member has the same block as the proposal
-            // add that member
-            for member in self.validators.owned_members() {
-                if member.validated.voter().header().id() == proposal.block().id() {
-                    new_validators.add_member(member).unwrap();
-                }
-            }
-        }
+        // if let Some(proposal) = self.proposed.proposal() {
+        //     // For each member, if the member has the same block as the proposal
+        //     // add that member
+        //     for member in self.validators.owned_members() {
+        //         if member.validated.voter().header().id() == proposal.block().id() {
+        //             new_validators.add_member(member).unwrap();
+        //         }
+        //     }
+        // }
 
         self.validators = new_validators;
     }
@@ -137,10 +137,10 @@ impl Mempool {
     }
 
     /// If validated list has reached consensus, get blockinfo
-    pub async fn wait_for_consensus_validated(&self) -> Option<BlockInfo> {
+    pub async fn wait_for_consensus_validated(&self, prev_header: BlockHeader) -> Option<BlockInfo> {
         self.notify().await.validator_notify.notified().await;
 
-        self.get_blockinfo().await
+        self.get_blockinfo(prev_header).await
     }
 
     /// If validated, do something real.
@@ -151,7 +151,7 @@ impl Mempool {
     /// Get block info from a list of validators.
     /// If the mempool does not contain the chosen block
     /// fetch it from the network by request.
-    pub async fn get_blockinfo(&self) -> Option<BlockInfo> {
+    pub async fn get_blockinfo(&self, prev_header: BlockHeader) -> Option<BlockInfo> {
         // Validators
         let validators = self.get_validators();
 
@@ -159,74 +159,55 @@ impl Mempool {
         // Validators must be in consensus
         let block_id = *validators.winning_vote().unwrap().0;
 
-        let proposal = self.get_proposal();
-
-        match &proposal {
-            Some(proposal) => {
-                if proposal.block().id() != block_id {
-                    // This means that the proposal
-                    // does not agree with the consensus
-                    // we return None, we can later receive the 
-                    // correct blockinfo later
-                    return None;
-                }
-            },
-            None => {}
+        // Block agreed upon by validators must exist
+        let block = if block_id == [0u8; 32] {
+            Block::empty(&prev_header)
+        } else {
+            self.get_block_by_id(block_id).unwrap()
         };
 
         Some(
-            BlockInfo::new(proposal, validators)
+            BlockInfo::new(
+                block, 
+                validators
+            )
         )
         
     }
 }
 
-// Setter methods
+// Getter methods 
 impl Mempool {
     /// Check if proposal is full
     pub fn is_full_proposals(&self) -> bool {
         self.sync_lists().proposed.is_full()
     }
 
-    /// Add a proposal to the MempoolState and update total subusers count
-    pub async fn add_proposal(&self, proposal: Proposal, subusers: u64) {
-        let is_full = {
-            let proposed = &mut self.sync_lists().proposed;
-
-            proposed.add(proposal, subusers);
-
-            proposed.is_full()
-        };
-
-        // Check if proposal is full
-        if is_full {
-            self.notify().await.proposer_notify.notify_one();
-        }
-    }
-
-    // Update proposal count
-    pub fn update_subusers(&self, subusers: u64) {
-        self.sync_lists().proposed.update_subusers(subusers);
-    }
-
     /// Get winning proposal to validate to network
-    pub fn get_proposal(&self) -> Option<Proposal> {
-        self.sync_lists().proposed.get_proposal().cloned()
+    pub fn get_winner_block(&self) -> Option<Block> {
+        self.sync_lists().proposed.winner_block().cloned()
     }
 
-    /// Get a proposal if it exists in mempool
-    pub fn get_proposal_by_block_id(&self, id: ID) -> Option<Proposal> {
-        let proposal = self.get_proposal()?;
-
-        if proposal.block().id() != id {
-            None
-        } else {
-            Some(proposal)
-        }
-
+    // Get winner proposal
+    pub fn get_winner_proposal(&self) -> Option<Proposal> {
+        self.sync_lists().proposed.winner_proposal().cloned()
     }
 
-    /// Compare blocks to find which one is to be proposed
+    /// check if a block exists
+    pub fn is_block(&self, block_id: ID) -> bool {
+        let proposed = &self.sync_lists().proposed;
+
+        proposed.get_block(block_id).is_some()
+    }
+
+    /// Get a block if it exists in mempool
+    pub fn get_block_by_id(&self, id: ID) -> Option<Block> {
+        let proposed = &self.sync_lists().proposed;
+
+        proposed.get_block(id).cloned()
+    }
+
+    /// Compare proposers to find which one is to be proposed
     pub fn cmp_proposers(&self, proposer: &Proposer) -> Ordering {
         self.sync_lists().proposed.cmp_block_gdc(proposer)
     }
@@ -239,6 +220,42 @@ impl Mempool {
     /// Get block info to put in blockchain
     pub fn get_validators(&self) -> Whiteroom<ValidatedWR, 33> {
         self.sync_lists().validators.clone()
+    }
+}
+
+// Setter methods
+impl Mempool {
+    /// Add a proposal to the MempoolState and update total subusers count
+    pub async fn add_proposal(&self, proposal: &Proposal, subusers: u64) {
+        let is_full = {
+            let proposed = &mut self.sync_lists().proposed;
+
+            proposed.add_proposal(proposal, subusers);
+
+            proposed.is_full()
+        };
+
+        // Check if proposal is full
+        if is_full {
+            self.notify().await.proposer_notify.notify_one();
+        }
+    }
+
+     // Add winner header to mempool
+    pub async fn add_winning_proposal(&self, proposal: Proposal, subusers: u64) {
+        self.add_proposal(&proposal, subusers).await;
+
+        self.sync_lists().proposed.update_winner(proposal);
+    }
+
+    // Add block to mempool
+    pub fn add_block(&self, block: Block) {
+        self.sync_lists().proposed.add_block(block);
+    }
+
+    // Update proposal count
+    pub fn update_subusers(&self, subusers: u64) {
+        self.sync_lists().proposed.update_subusers(subusers);
     }
 
     /// Add validator to mempool
@@ -275,8 +292,9 @@ mod tests {
         time::Duration,
     };
 
-    use marketplace_primitives::{
-        par_exec::WRVote, sync_final::{Block, BlockBody, BlockHeader, Proposal, Proposer, Validated, voter::validator::ValidatedWR},
+    use marketplace_helpers::objects::IdHash;
+use marketplace_primitives::{
+        sync_final::{Block, BlockBody, BlockHeader, Proposal, Validated, voter::validator::ValidatedWR},
     };
     use marketplace_wallet::Owner;
     use marketplace_wallet::voting::EXPECTED_VOTERS;
@@ -297,13 +315,14 @@ mod tests {
 
     fn proposal() -> Proposal {
         let owner = Owner::new_sig();
-        Proposal::new(&owner, Block::genesis())
+        let header = *Block::genesis().header();
+        Proposal::new(&owner, header, &header.prev())
     }
 
-    fn validated_for(proposer: &Proposer) -> ValidatedWR {
+    fn validated_for(proposal: &Proposal) -> ValidatedWR {
         let owner = Owner::new_sig();
-        let header = proposer.block().header();
-        let validated = Validated::new(&owner,  *header);
+        let seed = proposal.header().prev();
+        let validated = Validated::new(&owner, Some(proposal.clone()), &seed);
         ValidatedWR {
             validated,
             subusers: 1
@@ -315,7 +334,7 @@ mod tests {
     fn new_mempool_has_no_proposal() {
         let mempool = Mempool::new();
 
-        assert!(mempool.get_proposal().is_none());
+        assert!(mempool.get_winner_proposal().is_none());
     }
 
     // Adding a proposal should make it available for finalization.
@@ -323,20 +342,20 @@ mod tests {
     async fn added_proposal_can_be_retrieved() {
         let mempool = Mempool::new();
 
-        mempool.add_proposal(proposal(), 2).await;
+        mempool.add_winning_proposal(proposal(), 2).await;
 
-        assert!(mempool.get_proposal().is_some());
+        assert!(mempool.get_winner_proposal().is_some());
     }
 
     // Clearing the mempool should remove its current proposal and validator votes.
     #[tokio::test]
     async fn clear_removes_the_current_proposal() {
         let mempool = Mempool::new();
-        mempool.add_proposal(proposal(), 2).await;
+        mempool.add_winning_proposal(proposal(), 2).await;
 
         mempool.clear().await;
 
-        assert!(mempool.get_proposal().is_none());
+        assert!(mempool.get_winner_proposal().is_none());
         assert!(mempool.get_validators().members().next().is_none());
         assert!(!mempool.is_full_proposals());
     }
@@ -347,7 +366,7 @@ mod tests {
         let mempool = Mempool::new();
 
         mempool
-            .add_proposal(proposal(), EXPECTED_VOTERS as u64)
+            .add_proposal(&proposal(), EXPECTED_VOTERS as u64)
             .await;
 
         assert!(mempool.is_full_proposals());
@@ -358,7 +377,7 @@ mod tests {
     async fn update_subusers_completes_partial_proposal() {
         let mempool = Mempool::new();
 
-        mempool.add_proposal(proposal(), 1).await;
+        mempool.add_proposal(&proposal(), 1).await;
         mempool.update_subusers(EXPECTED_VOTERS as u64 - 1);
 
         assert!(mempool.is_full_proposals());
@@ -375,7 +394,7 @@ mod tests {
         });
 
         mempool
-            .add_proposal(proposal(), EXPECTED_VOTERS as u64)
+            .add_proposal(&proposal(), EXPECTED_VOTERS as u64)
             .await;
 
         timeout(Duration::from_secs(2), waiting)
@@ -390,9 +409,8 @@ mod tests {
     async fn add_proposal_releases_sync_lock_before_notification_wait() {
         let mempool = Arc::new(Mempool::new());
         let notification_guard = mempool.notify.write().await;
-        let mut adding = Box::pin(
-            mempool.add_proposal(proposal(), EXPECTED_VOTERS as u64),
-        );
+        let proposal = proposal();
+        let mut adding = Box::pin(mempool.add_proposal(&proposal, EXPECTED_VOTERS as u64));
 
         // Poll once so the addition reaches its notification wait while the
         // write lock deliberately prevents it from acquiring a read lock.
@@ -400,7 +418,7 @@ mod tests {
 
         let probe_mempool = Arc::clone(&mempool);
         let mut probe = tokio::task::spawn_blocking(move || {
-            probe_mempool.get_proposal().is_some()
+            probe_mempool.is_full_proposals()
         });
         let probe_progress = timeout(Duration::from_millis(250), &mut probe).await;
         let probe_timed_out = probe_progress.is_err();
@@ -425,61 +443,61 @@ mod tests {
         let mempool = Mempool::new();
         let first_owner = Owner::new_sig();
         let second_owner = Owner::new_sig();
-        let first = Proposal::new(&first_owner, Block::genesis());
-        let second = Proposal::new(&second_owner, Block::genesis());
+        let header = *Block::genesis().header();
+        let seed = header.prev();
+        let first = Proposal::new(&first_owner, header, &seed);
+        let second = Proposal::new(&second_owner, header, &seed);
         let second_pk = second_owner.pk().to_vec();
 
-        mempool.add_proposal(first, 1).await;
-        mempool.add_proposal(second, 1).await;
+        mempool.add_winning_proposal(first, 1).await;
+        mempool.add_winning_proposal(second, 1).await;
 
-        let retrieved = mempool.get_proposal().expect("proposal should exist");
+        let retrieved = mempool
+            .get_winner_proposal()
+            .expect("proposal should exist");
         assert_eq!(retrieved.voter().pk(), second_pk);
+        assert_eq!(retrieved.header().id(), header.id());
         assert_eq!(
             mempool.cmp_proposers(retrieved.voter()),
             std::cmp::Ordering::Equal,
         );
     }
 
-    // A validator matching the retained proposal should survive clear_validators,
-    // while a validator for another block should be removed.
+    // Clearing validators should remove votes regardless of which proposal they support.
     #[tokio::test]
-    async fn clear_validators_retains_only_votes_for_current_proposal() {
+    async fn clear_validators_removes_all_votes() {
         let mempool = Mempool::new();
         let owner = Owner::new_sig();
 
-        let retained_proposal = Proposal::new(&owner, Block::genesis());
-        mempool.add_proposal(retained_proposal.clone(), 1).await;
+        let retained_proposal = proposal();
         mempool
-            .add_validator(validated_for(&retained_proposal.voter()))
+            .add_winning_proposal(retained_proposal.clone(), 1)
+            .await;
+        mempool
+            .add_validator(validated_for(&retained_proposal))
             .await
             .expect("retained validator should be accepted");
 
         let next_header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
-        let next_block = Block::new(&next_header, BlockBody::new(Vec::new()));
-        let mismatched_proposal = Proposal::new(&owner, next_block);
+        let mismatched_proposal = Proposal::new(&owner, next_header, &next_header.prev());
         mempool
-            .add_validator(validated_for(&mismatched_proposal.voter()))
+            .add_validator(validated_for(&mismatched_proposal))
             .await
             .expect("mismatched validator should be accepted");
 
         mempool.clear_validators();
 
         let validators = mempool.get_validators();
-        assert_eq!(validators.len(), 1);
-        assert!(
-            validators
-                .members()
-                .all(|vote| vote.as_vote() == retained_proposal.voter().block().id())
-        );
+        assert_eq!(validators.len(), 0);
+        assert!(validators.members().next().is_none());
     }
 
     // Duplicate validators should be rejected without deadlock or a second insertion.
     #[tokio::test]
     async fn duplicate_validator_is_rejected() {
         let mempool = Mempool::new();
-        let owner = Owner::new_sig();
-        let proposal = Proposal::new(&owner, Block::genesis());
-        let validated = validated_for(proposal.voter());
+        let proposal = proposal();
+        let validated = validated_for(&proposal);
 
         mempool
             .add_validator(validated.clone())
@@ -498,19 +516,18 @@ mod tests {
     #[tokio::test]
     async fn add_validator_releases_sync_lock_before_notification_wait() {
         let mempool = Arc::new(Mempool::new());
-        let owner = Owner::new_sig();
-        let proposal = Proposal::new(&owner, Block::genesis());
+        let proposal = proposal();
         let threshold = marketplace_helpers::functions::bft_thresh(EXPECTED_VOTERS);
 
         for _ in 0..threshold - 1 {
             mempool
-                .add_validator(validated_for(proposal.voter()))
+                .add_validator(validated_for(&proposal))
                 .await
                 .expect("validator should be accepted before consensus");
         }
 
         let notification_guard = mempool.notify.write().await;
-        let mut adding = Box::pin(mempool.add_validator(validated_for(proposal.voter())));
+        let mut adding = Box::pin(mempool.add_validator(validated_for(&proposal)));
 
         // Poll once to reach the consensus notification wait while the write
         // lock prevents notification access.
@@ -558,8 +575,7 @@ mod tests {
 
                 start.wait();
                 runtime.block_on(async {
-                    let owner = Owner::new_sig();
-                    let new_proposal = Proposal::new(&owner, Block::genesis());
+                    let new_proposal = proposal();
                     let validator_votes =
                         marketplace_helpers::functions::bft_thresh(EXPECTED_VOTERS) as u64;
 
@@ -567,15 +583,22 @@ mod tests {
                         // Full proposals and consensus-reaching validators both
                         // exercise the notification-lock path while clears race.
                         mempool
-                            .add_proposal(proposal(), EXPECTED_VOTERS as u64)
+                            .add_winning_proposal(
+                                new_proposal.clone(),
+                                EXPECTED_VOTERS as u64,
+                            )
                             .await;
-                        let _ = mempool.get_proposal();
+                        let _ = mempool.get_winner_proposal();
                         mempool.update_subusers(1);
                         let _ = mempool.cmp_proposers(new_proposal.voter());
 
                         let validator_owner = Owner::new_sig();
-                        let validated =
-                            Validated::new(&validator_owner, *new_proposal.voter().block().header());
+                        let seed = new_proposal.header().prev();
+                        let validated = Validated::new(
+                            &validator_owner,
+                            Some(new_proposal.clone()),
+                            &seed,
+                        );
                         
                         mempool
                             .add_validator(ValidatedWR {
@@ -607,7 +630,7 @@ mod tests {
         }
 
         mempool.clear().await;
-        assert!(mempool.get_proposal().is_none());
+        assert!(mempool.get_winner_proposal().is_none());
         assert!(mempool.get_validators().members().next().is_none());
     }
 }

@@ -26,7 +26,7 @@ mod tests {
             state.get_gdc_balance(owner.as_lock()),
             marketplace_helpers::objects::WU::default()
         );
-        assert!(mempool.get_proposal().is_none());
+        assert!(mempool.get_winner_proposal().is_none());
         drop(jobs);
     }
 }

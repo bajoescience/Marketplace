@@ -9,9 +9,7 @@ use marketplace_wallet::{
 };
 
 use crate::{
-    Verify,
-    par_exec::WRVote,
-    sync_final::{BlockHeader, Proposer, voter::Voter},
+    Verify, par_exec::WRVote, sync_final::{Proposal, voter::Voter},
 };
 
 // This is a validator role
@@ -23,23 +21,18 @@ pub struct Validator {
     proof: VotingProof,
 
     // Validated blockheader
-    header: BlockHeader,
+    proposal: Option<Proposal>,
 }
 
 impl Validator {
     /// Build a new validator using a block id
-    fn new(owner: &Owner, header: BlockHeader) -> Self {
-        let votingproof = voting::vrf(owner, ROLE, &header.id());
+    fn new(owner: &Owner, proposal: Option<Proposal>, seed: &[u8]) -> Self {
+        let votingproof = voting::vrf(owner, ROLE, seed);
 
         Self {
             proof: votingproof,
-            header: header,
+            proposal,
         }
-    }
-
-    // Validator when there are no proposals
-    fn from_proposer(owner: &Owner, proposer: &Proposer) -> Self {
-        Self::new(owner, *proposer.block().header())
     }
 
     /// Verify a proposer identity and return it's VRF output
@@ -55,6 +48,11 @@ impl Validator {
     pub fn pk(&self) -> &[u8] {
         self.proof.pk()
     }
+
+    // Get proposal
+    pub fn proposal(&self) -> Option<&Proposal> {
+        self.proposal.as_ref()
+    }
 }
 
 impl Voter for Validator {
@@ -63,18 +61,8 @@ impl Voter for Validator {
         Lock::VOTER(functions::hash(self.pk()))
     }
 
-    fn seed(&self) -> ID {
-        self.header.id()
-    }
-
-    fn get_vrf_opt(&self) -> AgentResult<ID> {
-        let seed = self.seed();
-
-        self.verify(&seed)
-    }
-
-    fn header(&self) -> BlockHeader {
-        self.header
+    fn get_vrf_opt(&self, seed: &[u8]) -> AgentResult<ID> {
+        self.verify(seed)
     }
 }
 
@@ -91,22 +79,15 @@ pub struct Validated {
 
 impl Validated {
     /// Create a new Validated using the block id and validator
-    pub fn new(owner: &Owner, header: BlockHeader) -> Self {
-        let validator = Validator::new(owner, header);
+    pub fn new(owner: &Owner, proposal: Option<Proposal>, seed: &[u8]) -> Self {
+        let validator = Validator::new(owner, proposal, seed);
 
         let key = owner.sign(&validator.id());
+
         Self {
             voter: validator,
             auth: key,
         }
-    }
-
-    pub fn from_proposal(owner: &Owner, proposer: &Proposer) -> Self {
-        let validator = Validator::from_proposer(owner, proposer);
-
-        let key = owner.sign(&validator.id());
-
-        Self { voter: validator, auth: key }
     }
 }
 
@@ -146,7 +127,13 @@ impl PartialEq for ValidatedWR {
 
 impl WRVote for ValidatedWR {
     fn as_vote(&self) -> ID {
-        self.validated.voter.seed()
+        match &self.validated.voter().proposal {
+            Some(proposal) => proposal.header().id(),
+
+            // If no proposal, validators agree on this
+            // This value is also used in blockinfo
+            None => [0u8; 32]
+        }
     }
 
     fn votes(&self) -> usize {
@@ -156,23 +143,4 @@ impl WRVote for ValidatedWR {
 
 #[cfg(test)]
 mod tests {
-
-    use marketplace_helpers::{objects::IdHash};
-    use marketplace_wallet::Owner;
-
-    use crate::{
-       sync_final::{Block, Validator, voter::Voter},
-    };
-
-    // A validator's VRF proof should be verified against the block header ID used to create it.
-    #[test]
-    fn validator_uses_header_id_as_vrf_seed() {
-        let owner = Owner::new_sig();
-        let block = Block::empty(Block::genesis().header());
-        let header = *block.header();
-        let validator = Validator::new(&owner, header);
-
-        assert_eq!(validator.seed(), header.id());
-        assert!(validator.get_vrf_opt().is_ok());
-    }
 }
