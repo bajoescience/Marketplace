@@ -10,7 +10,7 @@ use marketplace_helpers::{
     functions,
     objects::{AgentResult, ID, IdHash, WU},
 };
-use marketplace_primitives::par_exec::{Contract, Tx, TxIdentifier, TxOpt, TxOptRef, contract::voter::{Voter}};
+use marketplace_primitives::par_exec::{Contract, JobContract, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, contract::voter::Voter};
 use marketplace_wallet::{Lock};
 
 // Helper functin to revert utxo
@@ -347,6 +347,88 @@ impl<B: Balances> State<B> {
         Ok(ref_opts)
     }
 
+    // Try to take input UTXO's for jobcontracts
+    pub fn get_workptr_utxos(
+        &self,
+        jobctr: &JobContract,
+    ) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
+        // Get goldcoin utxo list, which is the only currency that work can be done with
+
+        // This is safe because we only take inputs from the
+        // incomplete transaction
+        let job_tx = jobctr.get_tx();
+
+        let ref_opts= self.get_ref_opts(&jobctr.get_tx())?;
+
+        // Unlock each input coin
+        for (_, utxo) in &ref_opts {
+            if let Err(e) = jobctr.unlock_utxo(&utxo) {
+                // Revert removed utxos
+                self.revert_ref_opts(&job_tx, ref_opts, None);
+                return Err(e);
+            };
+        }
+
+        // Check sum of ref opts is equal to workptr spent
+        let ipt_sum = ref_opts.iter()
+            .fold(
+                WU::default(), 
+                |acc, (_, opt)| acc + opt.amount()
+            );
+
+        if ipt_sum != jobctr.work().work_size().into() {
+            // Revert removed utxos
+            self.revert_ref_opts(&job_tx, ref_opts, None);
+            return Err(format!(
+                "Err: Workptr work size is not equal to Tx ipts specified"
+            ))
+        }
+
+        Ok(ref_opts)
+    }
+
+    // Subtracts transaction inputs from the global state
+    // If inputs could not be found, a double spend error is assumed.
+    pub fn get_bill_utxos(&self, txctr: &TxContract) -> AgentResult<()> {
+        // Get the referenced utxos for each transaction.
+        // If any issues occur, rollback the removed
+
+        // Store each tx and corresponding utxos, so that if any
+        // rollback occurs, it can be referenced
+        let mut tx_ref_opts = Vec::new();
+
+        for tx in txctr.get_txs().iter() {
+            // Try to get ref opts for txs
+            match self.get_ref_opts(tx) {
+                Ok(ref_opts) => {
+                    // Store tx opts
+                    tx_ref_opts.push((tx, ref_opts.clone()));
+
+                    // Check that tx ipts sum is the same as opts sum
+                    if let Err(e) = self.compare_ipts_and_opts(tx, &ref_opts) {
+                        self.revert_txctr_utxos(tx_ref_opts);
+                        return Err(e);
+                    }
+
+                    // Check if txctr owns utxos
+                    for (_, utxo) in ref_opts {
+                        if let Err(e) = txctr.unlock_utxo(&utxo) {
+                            self.revert_txctr_utxos(tx_ref_opts);
+                            return Err(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Revert state changes
+                    self.revert_txctr_utxos(tx_ref_opts);
+                    return Err(e);
+                }
+            };
+        }
+
+        Ok(())
+    }
+
     // Revert outputs gotten from state given any error
     pub fn revert_ref_opts(
         &self, 
@@ -381,6 +463,15 @@ impl<B: Balances> State<B> {
         }
     }
 
+    pub fn revert_txctr_utxos(
+        &self, 
+        tx_ref_opts: Vec<(&Tx, Vec<(TxOptRef, TxOpt)>)>,
+    ) {
+        for (tx, ref_opts) in tx_ref_opts {
+            self.revert_ref_opts(tx, ref_opts, None);
+        }
+    }
+
     // Add utxo to state
     pub fn put_opts(&self, tx: &Tx) {
         let mut balances = self
@@ -402,10 +493,25 @@ impl<B: Balances> State<B> {
         }
     }
 
+    pub fn remove_ctr_ipt(&mut self, ctr: &Contract) -> AgentResult<()> {
+        // Remove contract ipts from state
+        match ctr {
+            Contract::JOB(jobctr) => {
+                self.get_workptr_utxos(jobctr)?;
+            },
+            Contract::TX(txctr) => {
+                self.get_bill_utxos(txctr)?;
+            },
+            _ => ()
+        }
+
+        Ok(())
+    }
+
     /// Update state with ctr
     /// This only done
     /// when adding new finalized blocks
-    pub fn update_state_with_ctr(&mut self, ctr: &Contract) -> AgentResult<()> {
+    pub fn add_ctr_opt(&mut self, ctr: &Contract) -> AgentResult<()> {
         match ctr {
             Contract::JOB(jobctr) => {
                 let tx = jobctr.get_tx();
@@ -443,6 +549,13 @@ impl<B: Balances> State<B> {
         }
 
         Ok(())
+    }
+
+    // Update state with ctr full
+    pub fn update_ctr_full(&mut self, ctr: &Contract) -> AgentResult<()> {
+        self.remove_ctr_ipt(ctr)?;
+
+        self.add_ctr_opt(ctr)
     }
 }
 
@@ -578,7 +691,7 @@ mod tests {
             Voter { ipt: reference },
             &other_owner,
         ));
-        assert!(state.update_state_with_ctr(&unauthorized).is_err());
+        assert!(state.add_ctr_opt(&unauthorized).is_err());
         assert_eq!(state.get_voter_list().total(), amount);
         assert!(state.get_voter_list().is_pinned(reference));
         assert_eq!(state.get_gdc_balance(voter_lock), WU::default());
@@ -587,7 +700,7 @@ mod tests {
             Voter { ipt: reference },
             &owner,
         ));
-        state.update_state_with_ctr(&authorized)?;
+        state.add_ctr_opt(&authorized)?;
 
         assert_eq!(state.get_voter_list().total(), WU::default());
         assert!(!state.get_voter_list().is_pinned(reference));

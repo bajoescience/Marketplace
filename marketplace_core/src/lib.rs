@@ -35,7 +35,8 @@ use std::{
     cmp::Ordering, format, sync::{Arc, Mutex}, time::Duration, vec,
 };
 
-use marketplace_helpers::objects::{AgentResult, EPOCH_DURATION, ID, IdHash, VOTER_DURATION};
+use async_recursion::async_recursion;
+use marketplace_helpers::objects::{AgentResult, EPOCH_DURATION, Epoch, ID, IdHash, VOTER_DURATION};
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
 use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, message::{NetworkRequest, NetworkResponse}};
 use marketplace_primitives::{
@@ -138,13 +139,13 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 
     /// Reset Sync task by replacing it with a fresh task
     /// aborting the old one.
-    async fn reset_sync(self: &Arc<Self>) {
+    fn reset_sync(self: &Arc<Self>) {
         // Get sync task handle
         let mut handle_guard = self.sync_final.lock().unwrap();
 
         // Take handle whch should always be Some
-        let handle = handle_guard.take().unwrap();
-        handle.abort();
+        let old_handle = handle_guard.take().unwrap();
+        old_handle.abort();
 
         // Assign new version of task
         let core_clone = Arc::clone(&self);
@@ -176,26 +177,46 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         let res = match req {
             NetworkRequest::GetBlockInfo(index) => {
                 if index == 0 {
-                    NetworkResponse::NotFound
+                    NetworkResponse::BadRequest
                 } else {
-                    let blockinfo = {
+                    if let Some(blockinfo) = {
                         self
                             .read_from_chain()
                             .await
                             .get_blockinfo_by_index(index)
                             .unwrap()
-                    };
-
-                    NetworkResponse::BlockInfo(
-                        blockinfo
-                    )
+                    } {
+                        NetworkResponse::BlockInfo(
+                            blockinfo
+                        )
+                    } else {
+                        NetworkResponse::NotFound
+                    }
                 }
             },
             NetworkRequest::GetBlock(id) => {
-                NetworkResponse::Block(
-                    self.mempool.get_block_by_id(id)
-                )
+                match self.mempool.get_block_by_id(id) {
+                    Some(block) => {
+                        NetworkResponse::Block(block)
+                    },
+                    None => NetworkResponse::NotFound
+                }
             },
+            NetworkRequest::GetBlockHeader(index) => {
+                match self.read_from_chain()
+                    .await
+                    .get_header_by_index(index)
+                    .unwrap()
+                {
+                    Some(header) => {
+                        NetworkResponse::BlockHeader(header)
+                    },
+                    None => NetworkResponse::NotFound
+                }
+            },
+            NetworkRequest::GetLatestBlockHeader => {
+                NetworkResponse::BlockHeader(self.latest_header().await)
+            }
         };
 
         self.network.respond(res, req_id).await.map_err(|err| err.to_string())?;
@@ -333,9 +354,6 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         proposal: Proposal,
         sender_id: Vec<u8>
     ) -> AgentResult<()> {
-        // Comapre block index with chain first
-        self.compare_chain(&proposal.voter().header(), sender_id.clone()).await?;
-
         // Subusers must be greater than 0
         let subusers = {
             self.read_from_chain()
@@ -375,6 +393,228 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     }
 }
 
+// Compare Blockchain methods
+impl<B: Balances + Send + Sync + 'static> Core<B> {
+    // Compare challenger block and own block at same index
+    // in both chains
+    async fn is_same_block_in_index(
+        &self, 
+        chain: &Blockchain<B>, 
+        peer: Vec<u8>,
+        index: Epoch
+    ) -> AgentResult<bool> {
+        let NetworkResponse::BlockHeader(challenger_hdr) = self.network.request(
+            peer, 
+            NetworkRequest::GetBlockHeader(index)
+        ).await? else {
+            return Err(format!(
+                "Err Adopt Chain: Invalid Network Response"
+            ));
+        };
+
+        let Some(own_header) = chain.get_header_by_index(index).unwrap() else {
+            return Ok(false)
+        };
+
+        Ok(challenger_hdr == own_header)
+    }
+    // Recursive method for getting
+    // where chains share a common block ancestor
+    #[async_recursion]
+    async fn get_common_chain_ancestor(
+        &self,
+        chain: &Blockchain<B>,
+        peer: Vec<u8>,
+        first_index: Epoch,
+        last_index: Epoch 
+    ) -> AgentResult<Epoch> {
+        // BASE CASE
+        if first_index == last_index {
+            // If index is 0, then return error
+            // Because the chain diverges at genesis block
+            if first_index == 0 {
+                return Err(format!(
+                    "Err Adopt Chain: Chain diverged at genesis cannot be adopted"
+                ));
+            }
+            return Ok(first_index + 1)
+        }
+
+        // index is gotten by getting midpoint between 
+        // init and last index
+        let index = first_index + ((last_index - first_index) / 2);
+
+        // Get challenger header at index and compare with own header
+        // If both headers agree, check upper middle of chain
+        // else check lower part of chain
+        if self.is_same_block_in_index(chain, peer.clone(), index).await? {
+            // Peek into next index if both chains diverge so we can
+            // break recursion early and return divergence index
+            if !self.is_same_block_in_index(chain, peer.clone(), index + 1).await? {
+                return Ok(index + 1);
+            }
+
+            self.get_common_chain_ancestor(chain, peer, index, last_index).await
+        } else {
+            self.get_common_chain_ancestor(chain, peer, first_index, index).await
+        }
+    }
+
+    // Adopt a challengers chain
+    // by recursively checking where both chain agree
+    // and building from there
+    async fn adopt_chain(
+        &self,
+        chain: &Blockchain<B>, 
+        peer: Vec<u8>,
+        last_index: Epoch,
+    ) -> AgentResult<()> {
+        // Store new chain blocks
+        let mut new_chain = Vec::new();
+
+        // Get index where both chains diverge
+        let diverged_index = self.get_common_chain_ancestor(
+            chain, 
+            peer.clone(), 
+            0, 
+            last_index
+        ).await?;
+
+        // Alt state to update as we receive blocks
+        let mut state = chain.new_state(diverged_index)?;
+
+        // Initialize previous header to update state
+        let mut prev_header = chain.get_header_by_index(diverged_index - 1)
+            .unwrap()
+            .ok_or("Err Replace BlockChain: Block at index not found")?;
+
+        // Fetch blocks from divergence to the last index
+        for index in diverged_index..=last_index {
+            // Request blockinfo for index
+            let res = self
+                .network
+                .request(
+                    peer.clone(), 
+                    NetworkRequest::GetBlockInfo(index)
+                ).await?;
+
+            let NetworkResponse::BlockInfo(blockinfo) = res else {
+                return Err(format!(
+                    "Err Adopt Chain: Blockinfo not found or invalid response"
+                ));
+            };
+
+            chain.validate_blockinfo(&blockinfo)?;
+
+            let block = blockinfo.block();
+
+            // Update state with block
+            chain.update_state_with_arbitrary_block(
+                block, 
+                &prev_header, 
+                &mut state
+            )?;
+
+            prev_header = *block.header();
+
+            // Add blockinfo to new chain vector
+            new_chain.push((index, blockinfo));
+        }
+
+        // Add blocks to db
+        // Clear any remaining redundant blocks in chain
+        chain.replace_chain(state, new_chain)?;
+
+        Ok(())
+    }
+
+    /// Compare two blockchains, by chain worth then chain length, then block hash.
+    /// This compares the current own chain, and the challenger chain
+    /// the peer `sender_id` is the owner of the challenger chain
+    /// 
+    fn compare_chain(
+        &self, 
+        own_latest_hdr: BlockHeader,
+        challenger_latest_hdr: BlockHeader
+    ) -> Ordering {
+        // First compare chains by worth
+        let ordering = own_latest_hdr.worth().partial_cmp(&challenger_latest_hdr.worth()).unwrap();
+
+        let Ordering::Equal = ordering else {
+            return ordering;
+        };
+
+        // Compare chains by length
+        let ordering = own_latest_hdr.index().partial_cmp(&challenger_latest_hdr.index()).unwrap();
+
+        let Ordering::Equal = ordering else {
+            return ordering;
+        };
+
+        // Compare chains by last block hash
+        // which is basically the chain hash
+        // the chain with the higher hash is chosen
+        own_latest_hdr.id().partial_cmp(&challenger_latest_hdr.id()).unwrap()
+    }
+
+    async fn decide_chain(
+        self: &Arc<Self>, 
+        sender_id: Vec<u8>,
+        proposal_header: &BlockHeader,
+    ) -> AgentResult<()> {
+        // We must lock down blockchain to ensure that no other 
+        // method can change the database while this method is comparing and 
+        // adding blocks
+        let chain = self.write_to_chain().await;
+
+        let NetworkResponse::BlockHeader(challenger_latest_hdr) = self.network.request(
+            sender_id.clone(), 
+            NetworkRequest::GetLatestBlockHeader
+        ).await? else {
+            return Err(format!(
+                "Err Compare Chain: Invalid Network Response"
+            ));
+        };
+
+        let own_latest_header = chain.latest_header();
+
+        // Compare the two chains
+        // the chosen chain is kept
+        // and the othe chain is regarded as "false"
+        match self.compare_chain(own_latest_header, challenger_latest_hdr) {
+            // Own > Challenger
+            Ordering::Greater => return Err(format!("Err Finalize Chain: False chain")),
+
+            // Own < Challenger
+            Ordering::Less => {
+                let last_index = challenger_latest_hdr.index();
+
+                self.adopt_chain(
+                    &chain, 
+                    sender_id,
+                    last_index
+                ).await?;
+
+                // Reset sync finalization task
+                self.reset_sync();
+
+                // After receiving all the blocks
+                // compare the block header with the new latest
+                // block if the proposal block references last block in the chain
+                chain.is_next(proposal_header)
+            },
+
+            Ordering::Equal => {
+                // Both ae the same chain
+                // but seem diffeent
+                return Err(format!(
+                    "Err Finalize Chain: Could not select chain, old chain is kept"
+                ))
+            },
+        }
+    }
+}
+
 // Handle methods for blocks
 impl<B: Balances + Send + Sync + 'static> Core<B> {
     // Fetch block from network
@@ -384,7 +624,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             NetworkRequest::GetBlock(block_id)
         ).await?;
 
-        let NetworkResponse::Block(Some(block)) = res else {
+        let NetworkResponse::Block(block) = res else {
             return Err(format!(
                 "Err Mempool update: Block not found or invalid response"
             ));
@@ -416,6 +656,14 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         subusers: u64,
     ) -> AgentResult<()> {
         let mempool = &self.mempool;
+
+        // Check if block proposed by proposal extends chain
+        if proposal.header().prev() != self.latest_header().await.id() {
+            self.decide_chain( 
+                sender_id.clone().expect("Peer must exist to compare chains"),
+                &proposal.header()
+            ).await?;
+        }
 
         // The new winner block is the one
         // with the highest new gdc extension to the blockchain
@@ -492,63 +740,6 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             validated: validated,
             subusers: validator_subusers
         }).await
-    }
-
-    // Compare received block index with node's latest index
-    // and handle accordingly
-    async fn compare_chain(self: &Arc<Self>, header: &BlockHeader, sender_id: Vec<u8>) -> AgentResult<()> {
-        let latest_header = {
-            self.read_from_chain().await.latest_header()
-        };
-        let chain_tip = latest_header.index() + 1;
-        
-        // Ensure block references prev header
-        match chain_tip.cmp(&header.index()) {
-            Ordering::Greater => {
-                // If chain tip index header is greater than received block
-                // index, then return error
-                return Err(format!("Error: Expired Block"));
-            }
-            Ordering::Less => {
-                // We must lock down blockchain to ensure that no other 
-                // method can change the database while this method is comparing and 
-                // adding blocks
-                let chain = self.write_to_chain().await;
-
-                // Request missing blocks
-                // starting from chain tip index
-                for index in chain_tip..header.index() {
-                    // Request blockinfo for index
-                    let res = self
-                        .network
-                        .request(
-                            sender_id.clone(), 
-                            NetworkRequest::GetBlockInfo(index)
-                        ).await?;
-
-                    let NetworkResponse::BlockInfo(Some(blockinfo)) = res else {
-                        return Err(format!(
-                            "Err: Blockinfo not found or invalid response"
-                        ));
-                    };
-
-                    // Add blockinfo to chain
-                    chain.publish_blockinfo(blockinfo, &self.jobs)?;
-                }
-
-                // Reset sync finalization task
-                self.reset_sync().await;
-
-                // After receiving all the blocks
-                // compare this block header with the new latest
-                // block if block references last block in the chain
-                chain.is_next(header)
-            }
-            Ordering::Equal => {
-                // Check if block references last block in the chain
-                self.read_from_chain().await.is_next(header)
-            },
-        }
     }
 
     async fn latest_header(&self) -> BlockHeader {
@@ -729,8 +920,9 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::{
+        cmp::Ordering,
+        collections::HashMap,
         fs,
         sync::{mpsc, Arc, Barrier},
         thread,
@@ -738,7 +930,7 @@ mod tests {
     };
 
     use marketplace_helpers::objects::{AgentResult, IdHash, WU};
-    use marketplace_ledger::{Blockchain, DefaultBalances, State};
+    use marketplace_ledger::{Blockchain, DefaultBalances};
     use marketplace_p2p::{
         ProtocolMessage, channel,
         message::{NetworkCommand, NetworkRequest, NetworkResponse},
@@ -778,7 +970,7 @@ mod tests {
     ) {
         let path = test_db(name);
         let chain = Arc::new(RwLock::new(
-            Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap(),
+            Blockchain::init(&path).unwrap(),
         ));
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -802,7 +994,7 @@ mod tests {
     ) {
         let path = test_db(name);
         let chain = Arc::new(RwLock::new(
-            Blockchain::init(&path, State::<DefaultBalances>::new()).unwrap(),
+            Blockchain::init(&path).unwrap(),
         ));
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -824,7 +1016,7 @@ mod tests {
         let path = test_db(name);
         let genesis = Block::test_genesis(owner);
         let chain = Arc::new(RwLock::new(
-            Blockchain::test(&path, State::<DefaultBalances>::new(), genesis).unwrap(),
+            Blockchain::test(&path, genesis).unwrap(),
         ));
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -874,7 +1066,7 @@ mod tests {
             commands.try_recv(),
             Ok(NetworkCommand::Response {
                 req_id,
-                res: NetworkResponse::BlockInfo(Some(_)),
+                res: NetworkResponse::BlockInfo(_),
             }) if req_id == "stored"
         ));
         fs::remove_file(path).unwrap();
@@ -901,7 +1093,7 @@ mod tests {
             response,
             Some(NetworkCommand::Response {
                 req_id,
-                res: NetworkResponse::BlockInfo(None),
+                res: NetworkResponse::NotFound,
             }) if req_id == "missing"
         ));
     }
@@ -921,7 +1113,7 @@ mod tests {
             commands.try_recv(),
             Ok(NetworkCommand::Response {
                 req_id,
-                res: NetworkResponse::Block(None),
+                res: NetworkResponse::NotFound,
             }) if req_id == "block"
         ));
         fs::remove_file(path).unwrap();
@@ -1107,247 +1299,177 @@ mod tests {
 
     #[test]
     fn equal_chain_header_is_accepted() {
-        let (path, runtime, core) = core("compare_equal");
+        let (path, _runtime, core) = core("compare_equal");
         let header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
 
-        assert!(runtime.block_on(core.compare_chain(&header, vec![1])).is_ok());
+        assert_eq!(core.compare_chain(header, header), Ordering::Equal);
         fs::remove_file(path).unwrap();
     }
 
-    // Concurrent comparisons of the same next-height header must complete without lock contention.
+    // Concurrent calls to the pure chain-ranking operation must return the same result.
     #[test]
     fn concurrent_equal_chain_comparisons_make_progress() {
-        let (path, runtime, core) = core("compare_concurrent_equal");
+        let (path, _runtime, core) = core("compare_concurrent_equal");
         let header = BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
+        let core = Arc::new(core);
+        let barrier = Arc::new(Barrier::new(3));
+        let (sender, receiver) = mpsc::channel();
+        let mut handles = Vec::new();
 
-        let results = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(
-                    core.compare_chain(&header, vec![1]),
-                    core.compare_chain(&header, vec![2]),
-                )
-            })
-            .await
-        });
+        for _ in 0..2 {
+            let core = Arc::clone(&core);
+            let barrier = Arc::clone(&barrier);
+            let sender = sender.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                sender.send(core.compare_chain(header, header)).unwrap();
+            }));
+        }
+        drop(sender);
+        barrier.wait();
 
-        assert!(
-            results.is_ok(),
-            "concurrent chain comparisons deadlocked"
-        );
-        let (first, second) = results.unwrap();
-        assert!(first.is_ok());
-        assert!(second.is_ok());
+        for _ in 0..2 {
+            assert_eq!(
+                receiver.recv_timeout(Duration::from_secs(2)),
+                Ok(Ordering::Equal),
+                "concurrent chain comparisons did not make progress"
+            );
+        }
+        for handle in handles {
+            handle.join().expect("chain comparison worker panicked");
+        }
         fs::remove_file(path).unwrap();
     }
 
+    // A longer chain wins when both tips have generated the same worth.
     #[test]
-    fn expired_chain_header_is_rejected() {
-        let (path, runtime, core) = core("compare_expired");
-
-        let err = runtime
-            .block_on(core.compare_chain(Block::genesis().header(), vec![1]))
-            .unwrap_err();
-        assert_eq!(err, "Error: Expired Block");
-        fs::remove_file(path).unwrap();
-    }
-
-    // A next-height header must extend the local tip; otherwise it is on a different fork.
-    #[test]
-    fn next_height_header_with_wrong_previous_hash_is_rejected() {
-        let (path, runtime, core) = core("compare_wrong_prev");
-        let unrelated = Block::new(Block::genesis().header(), BlockBody::genesis());
-        let mut wrong_prev_bytes =
-            BlockHeader::new(unrelated.header(), &BlockBody::empty()).serialize();
-        wrong_prev_bytes[..8].copy_from_slice(&1u64.to_le_bytes());
-        let wrong_prev_header = BlockHeader::from_bytes(&wrong_prev_bytes).unwrap();
-        let result = runtime.block_on(core.compare_chain(&wrong_prev_header, vec![1]));
+    fn compare_chain_prefers_longer_tip_when_worth_is_equal() {
+        let (path, _runtime, core) = core("compare_longer_tip");
+        let genesis = Block::genesis();
+        let next = Block::empty(genesis.header());
 
         assert_eq!(
-            result.unwrap_err(),
-            "Err: Block proposed is not part of the chain"
+            genesis.header().worth(),
+            next.header().worth()
+        );
+        assert_eq!(
+            core.compare_chain(*next.header(), *genesis.header()),
+            Ordering::Greater
         );
         fs::remove_file(path).unwrap();
     }
 
-    // A future header should fetch each missing block in order, extend the local chain,
-    // and then verify that the received header follows the synchronized tip.
+    // If worth and height tie, the block hash provides a stable final ordering.
     #[test]
-    fn compare_chain_fetches_missing_blocks_and_accepts_extension() {
-        let (path, runtime, core, mut commands) = core_with_commands("compare_fetch_missing");
+    fn compare_chain_uses_hash_as_final_tiebreaker() {
+        let (path, _runtime, core) = core("compare_hash_tiebreak");
+        let first = BlockHeader::new(Block::genesis().header(), &BlockBody::empty());
+        let mut second_bytes = first.serialize();
+        *second_bytes.last_mut().expect("header serialization is nonempty") ^= 1;
+        let second = BlockHeader::from_bytes(&second_bytes).unwrap();
+
+        assert_eq!(first.index(), second.index());
+        assert_eq!(first.worth(), second.worth());
+        assert_ne!(first.id(), second.id());
+        assert_eq!(
+            core.compare_chain(first, second),
+            first.id().cmp(&second.id())
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    // Generated worth takes priority over chain length when comparing tips.
+    #[test]
+    fn compare_chain_prefers_worth_before_length() {
+        let (path, _runtime, core) = core("compare_worth_priority");
+        let genesis = Block::genesis();
+        let short_low = BlockHeader::new(genesis.header(), &BlockBody::empty());
+        let long_low = BlockHeader::new(&short_low, &BlockBody::empty());
+        let mut high_worth_bytes = short_low.serialize();
+        // Empty-body headers encode index, absent merkle root, and parent before worth.
+        let mut encoded_worth = [0; 16];
+        encoded_worth[0] = 1;
+        high_worth_bytes[41..57].copy_from_slice(&encoded_worth);
+        let short_high = BlockHeader::from_bytes(&high_worth_bytes).unwrap();
+
+        assert!(short_high.worth() > long_low.worth());
+        assert!(short_high.index() < long_low.index());
+        assert_eq!(
+            core.compare_chain(short_high, long_low),
+            Ordering::Greater
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    // Chain adoption must reject a peer block-info that is not backed by consensus
+    // and leave the local tip unchanged.
+    #[test]
+    fn adopt_chain_rejects_blockinfo_without_consensus() {
+        let (path, runtime, core, mut commands) = core_with_commands("adopt_invalid_blockinfo");
         let genesis_header = with_chain(&core, |chain| chain.latest_header());
-        let block_one = Block::empty(&genesis_header);
-        let target_header = *Block::empty(block_one.header()).header();
-        let block_one_info =
-            consensused_blockinfo(&core, block_one.clone(), 0, None);
+        let local_block = Block::empty(&genesis_header);
+        let local_info = consensused_blockinfo(&core, local_block.clone(), 0, None);
+        with_chain_write(&core, |chain| chain.publish_blockinfo(local_info, &core.jobs))
+            .unwrap();
 
-        let comparison = runtime.block_on(async {
-            let compare_core = Arc::clone(&core);
-            let compare_task = tokio::spawn(async move {
-                compare_core
-                    .compare_chain(&target_header, vec![7, 8, 9])
-                    .await
+        let invalid_block = Block::new(&genesis_header, BlockBody::genesis());
+        let invalid_header = *invalid_block.header();
+        let invalid_info = BlockInfo::new(
+            invalid_block,
+            Whiteroom::<ValidatedWR, 33>::new(),
+        );
+        let adopt_core = Arc::clone(&core);
+
+        let result = runtime.block_on(async {
+            let adopt_task = tokio::spawn(async move {
+                let chain = adopt_core.chain.write().await;
+                adopt_core.adopt_chain(&chain, vec![7, 8, 9], 1).await
             });
-            let mut reader_task = None;
 
-            for (expected_index, info) in [(1, block_one_info)] {
+            for (index, expected_header) in [
+                (0, genesis_header),
+                (1, invalid_header),
+            ] {
                 let Some(NetworkCommand::Request {
                     peer,
-                    request: NetworkRequest::GetBlockInfo(index),
+                    request: NetworkRequest::GetBlockHeader(requested_index),
                     reply,
                 }) = tokio::time::timeout(Duration::from_secs(2), commands.recv())
                     .await
-                    .expect("chain comparison deadlocked waiting for missing block")
+                    .expect("adoption timed out waiting for a peer header")
                 else {
-                    std::panic!(
-                        "chain comparison did not request block info at index {expected_index}"
-                    );
+                    std::panic!("adoption did not request peer header {index}");
                 };
                 assert_eq!(peer, vec![7, 8, 9]);
-                assert_eq!(index, expected_index);
-                if expected_index == 1 {
-                    let reader_core = Arc::clone(&core);
-                    reader_task = Some(tokio::spawn(async move {
-                        tokio::time::timeout(Duration::from_secs(2), async {
-                            reader_core
-                                .chain
-                                .read()
-                                .await
-                                .latest_header()
-                                .index()
-                        })
-                        .await
-                    }));
-                }
-                reply.send(NetworkResponse::BlockInfo(Some(info))).unwrap();
+                assert_eq!(requested_index, index);
+                reply
+                    .send(NetworkResponse::BlockHeader(expected_header))
+                    .unwrap();
             }
 
-            let comparison = tokio::time::timeout(Duration::from_secs(2), compare_task)
-                .await
-                .expect("chain comparison did not finish after receiving missing blocks");
-            let reader_index = tokio::time::timeout(
-                Duration::from_secs(2),
-                reader_task.expect("concurrent reader was not started"),
-            )
-            .await
-            .expect("concurrent chain reader remained blocked after synchronization")
-            .expect("concurrent chain reader task panicked")
-            .expect("concurrent chain reader timed out");
-
-            (comparison, reader_index)
-        });
-        let (comparison, reader_index) = comparison;
-        let latest_index = with_chain(&core, |chain| chain.latest_header().index());
-        assert!(
-            matches!(comparison, Ok(Ok(()))),
-            "comparison should verify the received header after syncing gaps; got {comparison:?}"
-        );
-
-        if let Some(task) = core.sync_final.lock().unwrap().take() {
-            task.abort();
-            runtime.block_on(async {
-                let _ = task.await;
-            });
-        }
-        fs::remove_file(path).unwrap();
-
-        assert_eq!(latest_index, 1, "missing blockinfos were not committed");
-        assert_eq!(reader_index, 1, "concurrent reader missed the synchronized tip");
-        assert!(
-            matches!(comparison, Ok(Ok(()))),
-            "comparison should verify the received header after syncing gaps; got {comparison:?}"
-        );
-    }
-
-    // A peer's block-info must be validated before it is committed during catch-up.
-    #[test]
-    fn compare_chain_rejects_unvalidated_blockinfo_without_advancing_tip() {
-        let (path, runtime, core, mut commands) =
-            core_with_commands("compare_reject_invalid_blockinfo");
-        let invalid_block = Block::new(Block::genesis().header(), BlockBody::genesis());
-        let invalid_info = consensused_blockinfo(&core, invalid_block.clone(), 0, None);
-        let target_header = *Block::empty(invalid_block.header()).header();
-
-        let result = runtime.block_on(async {
-            let compare_core = Arc::clone(&core);
-            let compare_task = tokio::spawn(async move {
-                compare_core
-                    .compare_chain(&target_header, vec![9, 8, 7])
-                    .await
-            });
-
             let Some(NetworkCommand::Request {
                 request: NetworkRequest::GetBlockInfo(1),
                 reply,
                 ..
             }) = tokio::time::timeout(Duration::from_secs(2), commands.recv())
                 .await
-                .expect("chain comparison timed out waiting for invalid block-info")
+                .expect("adoption timed out waiting for block info")
             else {
-                std::panic!("chain comparison did not request the missing block-info");
+                std::panic!("adoption did not request block info at the divergence");
             };
-            reply.send(NetworkResponse::BlockInfo(Some(invalid_info))).unwrap();
+            reply.send(NetworkResponse::BlockInfo(invalid_info)).unwrap();
 
-            tokio::time::timeout(Duration::from_secs(2), compare_task)
+            tokio::time::timeout(Duration::from_secs(2), adopt_task)
                 .await
-                .expect("chain comparison did not finish after invalid block-info")
-                .expect("chain comparison task panicked")
+                .expect("adoption did not finish after invalid block info")
+                .expect("adoption task panicked")
         });
 
-        if let Some(task) = core.sync_final.lock().unwrap().take() {
-            task.abort();
-            runtime.block_on(async {
-                let _ = task.await;
-            });
-        }
-
-        let tip_index = with_chain(&core, |chain| chain.latest_header().index());
-        fs::remove_file(path).unwrap();
-
-        assert!(
-            result.is_err() && tip_index == 0,
-            "invalid peer block-info must be rejected without changing the chain; result={result:?}, tip={tip_index}"
-        );
-    }
-
-    // Missing or unexpected block-info responses should stop synchronization without
-    // advancing the local chain or blocking the comparison task.
-    #[test]
-    fn compare_chain_rejects_missing_blockinfo_response() {
-        let (path, runtime, core, mut commands) = core_with_commands("compare_missing_response");
-        let first = Block::empty(&with_chain(&core, |chain| chain.latest_header()));
-        let target = Block::empty(first.header());
-        let result = runtime.block_on(async {
-            let compare_core = Arc::clone(&core);
-            let compare_task = tokio::spawn(async move {
-                compare_core
-                    .compare_chain(target.header(), vec![4, 5, 6])
-                    .await
-            });
-
-            let Some(NetworkCommand::Request {
-                request: NetworkRequest::GetBlockInfo(1),
-                reply,
-                ..
-            }) = tokio::time::timeout(Duration::from_secs(2), commands.recv())
-                .await
-                .expect("chain comparison deadlocked waiting for a block")
-            else {
-                std::panic!("chain comparison did not request missing block info");
-            };
-            reply.send(NetworkResponse::NotFound).unwrap();
-
-            tokio::time::timeout(Duration::from_secs(2), compare_task)
-                .await
-                .expect("chain comparison did not return after a missing response")
-                .unwrap()
-        });
+        assert!(result.is_err());
         assert_eq!(
-            result.unwrap_err(),
-            "Err: Blockinfo not found or invalid response"
-        );
-        assert_eq!(
-            with_chain(&core, |chain| chain.latest_header().index()),
-            0
+            with_chain(&core, |chain| chain.latest_header().id()),
+            local_block.id(),
+            "an invalid peer block-info must not change the local tip"
         );
         fs::remove_file(path).unwrap();
     }
@@ -1642,6 +1764,47 @@ mod tests {
                 .map(|stored| stored.header().index()),
             Some(1)
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    // A funded validator must not make an embedded proposal from an unfunded
+    // owner acceptable through Core's network-message handler.
+    #[test]
+    fn handle_validated_rejects_unfunded_embedded_proposal() {
+        let (path, runtime, core) = core("unfunded_embedded_proposal");
+        let seed = with_chain(&core, |chain| chain.latest_header().id());
+        let block = Block::empty(&with_chain(&core, |chain| chain.latest_header()));
+        let proposal_owner = Owner::new_sig();
+        let proposal = Proposal::new(&proposal_owner, *block.header(), &seed);
+        let stake = WU::try_from(WU::GDC().inner().saturating_mul(3)).unwrap();
+        let (validator_owner, validated, expected_subusers) = (0..256)
+            .find_map(|_| {
+                let owner = Owner::new_sig();
+                let validated = Validated::new(&owner, Some(proposal.clone()), &seed);
+                let total = with_chain(&core, |chain| chain.voter_total() + stake);
+                let subusers = marketplace_wallet::voting::subusers_count(
+                    validated.voter().get_vrf_opt(&seed).ok()?,
+                    stake,
+                    total,
+                )
+                .ok()?;
+                (subusers > 0).then_some((owner, validated, subusers))
+            })
+            .expect("could not construct a validator with positive stake-derived votes");
+
+        fund_voter(&core, &validator_owner, stake);
+        assert_eq!(
+            with_chain(&core, |chain| chain.get_subusers(validated.voter()).unwrap()),
+            expected_subusers
+        );
+        assert!(
+            runtime
+                .block_on(core.handle_validated(validated, Some(vec![1])))
+                .is_err(),
+            "an unfunded embedded proposer must be rejected"
+        );
+        assert!(core.mempool.get_winner_proposal().is_none());
+
         fs::remove_file(path).unwrap();
     }
 

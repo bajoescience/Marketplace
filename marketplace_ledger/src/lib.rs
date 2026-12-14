@@ -10,6 +10,7 @@ pub use state::{Balances, DefaultBalances, State};
 
 #[cfg(test)]
 mod tests {
+    use marketplace_helpers::objects::IdHash;
     use marketplace_wallet::Owner;
 
     use crate::{DefaultBalances, Jobs, Mempool, State};
@@ -28,5 +29,23 @@ mod tests {
         );
         assert!(mempool.get_winner_proposal().is_none());
         drop(jobs);
+    }
+
+    // The publicly re-exported blockchain API should initialize and expose genesis.
+    #[test]
+    fn public_blockchain_api_initializes_genesis() {
+        let path = std::env::temp_dir().join(format!(
+            "marketplace_ledger_public_api_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let chain = crate::Blockchain::<DefaultBalances>::init(&path).unwrap();
+        let genesis = chain.genesis_block().unwrap();
+
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain.latest_header().id(), genesis.id());
+
+        drop(chain);
+        std::fs::remove_file(path).unwrap();
     }
 }

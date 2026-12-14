@@ -103,13 +103,13 @@ impl ProposedBlock {
                     .unwrap();
 
                 if let Ordering::Equal = ordering {
-                    // Comapre block ids, the one with lower block id is considered greater
+                    // Comapre block ids, the one with higher block id is considered greater
                     let proposer_id = proposer.header().id();
                     let current_id = current_winner.header().id();
 
-                    // If proposer id is less than current_winner
+                    // If proposer id is greater than current_winner
                     // return Ordering::Greater
-                    return current_id.partial_cmp(&proposer_id).unwrap();
+                    return proposer_id.partial_cmp(&current_id).unwrap();
                 }
 
                 return ordering;
