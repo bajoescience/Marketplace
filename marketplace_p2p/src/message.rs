@@ -1,6 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::objects::{Epoch, ID};
-use marketplace_primitives::{par_exec::{JobContract, ResultPtr, TxContract}, sync_final::{Block, Proposal, Validated, blockinfo::BlockInfo}};
+use marketplace_primitives::{par_exec::{JobContract, ResultPtr, TxContract}, sync_final::{Block, BlockHeader, Proposal, Validated, blockinfo::BlockInfo}};
 use marketplace_wallet::{Key};
 use tokio::sync::oneshot;
 
@@ -20,13 +20,17 @@ pub enum NetworkRequest {
     // Get proposal using block id
     GetBlock(ID),
     GetBlockInfo(Epoch),
+    GetBlockHeader(Epoch),
+    GetLatestBlockHeader
 }
 
 // Network Responses
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub enum NetworkResponse {
-    Block(Option<Block>),
-    BlockInfo(Option<BlockInfo>),
+    Block(Block),
+    BlockInfo(BlockInfo),
+    BlockHeader(BlockHeader),
+    BadRequest,
     NotFound,
     ERROR
 }

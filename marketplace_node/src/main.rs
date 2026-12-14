@@ -52,9 +52,8 @@ async fn main() -> StdResult<()> {
 
     // Blockchain
     let path = test_db("main");
-    let chain = Arc::new(RwLock::new(Blockchain::test(
+    let chain = Arc::new(RwLock::new(Blockchain::<DefaultBalances>::test(
         &path, 
-        state,
         genesis_block.clone()
     ).unwrap()));
 

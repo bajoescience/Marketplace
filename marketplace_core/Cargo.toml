@@ -15,4 +15,5 @@ marketplace_ledger = { path = "../marketplace_ledger", version = "0.1.0" }
 marketplace_worker = { path = "../marketplace_worker", version = "0.1.0" }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3.32"
+async-recursion = "1.2.0"
 

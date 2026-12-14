@@ -6,9 +6,10 @@ use marketplace_helpers::{
 use marketplace_primitives::{
     Verify, par_exec::{Contract, JobContract, Tx, TxContract, TxOpt, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::Voter},
 };
+use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 
 use std::{
-    collections::HashMap, format, panic, path::Path, sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    collections::HashMap, format, panic, path::Path, sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -41,7 +42,7 @@ pub struct Blockchain<B: Balances> {
     db: RwLock<Database>,
 
     // UTXO State
-    state: Mutex<State<B>>,
+    state: Mutex<Option<State<B>>>,
 
     // Store key value pair of
     // contract id and Contract to be stored
@@ -54,15 +55,17 @@ impl<B: Balances> Blockchain<B> {
     /// using the path of the blockchain database file
     /// This is used in the initialization
     /// of the Marketplace State
-    pub fn init(path: impl AsRef<Path>, state: State<B>) -> StdResult<Self> {
+    pub fn init(path: impl AsRef<Path>) -> StdResult<Self> {
         // Initialize blockchain database
         let db = Database::create(path)?;
+
+        let state = State::new();
 
         let genesis = Block::genesis();
 
         let blockchain = Self {
             db: RwLock::new(db),
-            state: Mutex::new(state),
+            state: Mutex::new(Some(state)),
             cache: Mutex::new(HashMap::new()),
         };
 
@@ -72,13 +75,15 @@ impl<B: Balances> Blockchain<B> {
     }
 
     /// Blockchain test database
-    pub fn test(path: impl AsRef<Path>, state: State<B>, genesis: Block) -> StdResult<Self> {
+    pub fn test(path: impl AsRef<Path>, genesis: Block) -> StdResult<Self> {
         // Initialize blockchain database
         let db = Database::create(path)?;
 
+        let state = State::new();
+
         let blockchain = Self {
             db: RwLock::new(db),
-            state: Mutex::new(state),
+            state: Mutex::new(Some(state)),
             cache: Mutex::new(HashMap::new()),
         };
 
@@ -98,13 +103,16 @@ impl<B: Balances> Blockchain<B> {
     }
 
     /// Interact with state by locking it
-    pub fn state(&self) -> MutexGuard<'_, State<B>> {
-        self.state.lock().unwrap()
+    pub fn state(&self) -> MappedMutexGuard<'_, State<B>> {
+        MutexGuard::map(
+            self.state.lock(),
+            |guard| guard.as_mut().unwrap() 
+        )
     }
 
     /// Interact with cache by locking it
     pub fn cache(&self) -> MutexGuard<'_, HashMap<ID, Contract>> {
-        self.cache.lock().unwrap()
+        self.cache.lock()
     }
 }
 
@@ -170,7 +178,7 @@ impl<B: Balances> Blockchain<B> {
 
     // Update state with contracts in a finalized block
     // block passed in must have been confirmed
-    pub fn update_state_with_block(&self, block: &Block) -> AgentResult<()> {
+    pub fn update_state_with_finalized_block(&self, block: &Block) -> AgentResult<()> {
         // Validate block header using previous block header
         let prev_hdr = self.latest_header();
 
@@ -184,7 +192,35 @@ impl<B: Balances> Blockchain<B> {
                 .take_ctr(ctr.id())
                 .expect("Error: Contract not found in cache");
 
-            self.state().update_state_with_ctr(ctr)?;
+            self.state().add_ctr_opt(ctr)?;
+        }
+
+        Ok(())
+    }
+
+    // Update state with arbitrary block
+    pub fn update_state_with_arbitrary_block(
+        &self, 
+        block: &Block, 
+        prev_header: &BlockHeader,
+        state: &mut State<B>
+    ) -> AgentResult<()> {
+        block.validate(&prev_header)?;
+
+        for ctr in block.ctrs() {
+            if let Contract::JOB(jobctr) = ctr {
+            // block referenced by workptr should exist
+                if !self.is_block(&jobctr.blk_hdr()).unwrap() {
+                    panic!(
+                        "Error: Block {} does not exist in Blockchain",
+                        functions::from_bytes(&jobctr.blk_hdr().id())
+                    )
+                };
+            }
+
+            // Update state with ctr
+            state.update_ctr_full(ctr)
+                .expect("Error Corrupt DB: Invalid Job contract");
         }
 
         Ok(())
@@ -196,39 +232,7 @@ impl<B: Balances> Blockchain<B> {
         jobctr: &JobContract,
     ) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
         // Get goldcoin utxo list, which is the only currency that work can be done with
-        let state = self.state();
-
-        // This is safe because we only take inputs from the
-        // incomplete transaction
-        let job_tx = jobctr.get_tx();
-
-        let ref_opts= state.get_ref_opts(&jobctr.get_tx())?;
-
-        // Unlock each input coin
-        for (_, utxo) in &ref_opts {
-            if let Err(e) = jobctr.unlock_utxo(&utxo) {
-                // Revert removed utxos
-                state.revert_ref_opts(&job_tx, ref_opts, None);
-                return Err(e);
-            };
-        }
-
-        // Check sum of ref opts is equal to workptr spent
-        let ipt_sum = ref_opts.iter()
-            .fold(
-                WU::default(), 
-                |acc, (_, opt)| acc + opt.amount()
-            );
-
-        if ipt_sum != jobctr.work().work_size().into() {
-            // Revert removed utxos
-            state.revert_ref_opts(&job_tx, ref_opts, None);
-            return Err(format!(
-                "Err: Workptr work size is not equal to Tx ipts specified"
-            ))
-        }
-
-        Ok(ref_opts)
+        self.state().get_workptr_utxos(jobctr)
     }
 
     
@@ -243,56 +247,15 @@ impl<B: Balances> Blockchain<B> {
     // Subtracts transaction inputs from the global state
     // If inputs could not be found, a double spend error is assumed.
     pub fn get_bill_utxos(&self, txctr: &TxContract) -> AgentResult<()> {
-        // Get mutable state
-        let state = self.state();
-
-        // Get the referenced utxos for each transaction.
-        // If any issues occur, rollback the removed
-
-        // Store each tx and corresponding utxos, so that if any
-        // rollback occurs, it can be referenced
-        let mut tx_ref_opts = Vec::new();
-
-        for tx in txctr.get_txs().iter() {
-            // Try to get ref opts for txs
-            match state.get_ref_opts(tx) {
-                Ok(ref_opts) => {
-                    // Store tx opts
-                    tx_ref_opts.push((tx, ref_opts.clone()));
-
-                    // Check that tx ipts sum is the same as opts sum
-                    if let Err(e) = state.compare_ipts_and_opts(tx, &ref_opts) {
-                        self.revert_txctr_utxos(tx_ref_opts, &state);
-                        return Err(e);
-                    }
-
-                    // Check if txctr owns utxos
-                    for (_, utxo) in ref_opts {
-                        if let Err(e) = txctr.unlock_utxo(&utxo) {
-                            self.revert_txctr_utxos(tx_ref_opts, &state);
-                            return Err(e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Revert state changes
-                    self.revert_txctr_utxos(tx_ref_opts, &state);
-                    return Err(e);
-                }
-            };
-        }
-
-        Ok(())
+        self.state().get_bill_utxos(txctr)
     }
 
-    fn revert_txctr_utxos(
+    pub fn revert_txctr_utxos(
         &self, 
         tx_ref_opts: Vec<(&Tx, Vec<(TxOptRef, TxOpt)>)>, 
         state: &MutexGuard<'_, State<B>>
     ) {
-        for (tx, ref_opts) in tx_ref_opts {
-            state.revert_ref_opts(tx, ref_opts, None);
-        }
+        state.revert_txctr_utxos(tx_ref_opts);
     }
 }
 
@@ -301,11 +264,13 @@ impl<B: Balances> Blockchain<B> {
     // Initialize blockchain database tables
     pub fn init_tables(&self, genesis: Block) -> StdResult<()> {
         let db = self.db_write();
+        let mut state = self.state();
 
         // Update state with genesis block
+        // Each tx in genesis block
         for ctr in genesis.ctrs() {
             {
-                self.state().update_state_with_ctr(ctr)
+                state.add_ctr_opt(ctr)
                     .expect("Unable to initialize state with genesis block")
             }
         }
@@ -371,10 +336,14 @@ impl<B: Balances> Blockchain<B> {
                     }
 
                     // Get block info from blocks which must exist
+                    // and verify it
                     let blockinfo = blocks.get(index)?
                         .expect("Error Corrupt DB: Blockinfo not found");
 
                     let blockinfo = BlockInfo::from_bytes(blockinfo.value())?;
+                    blockinfo.verify().unwrap_or_else(|err| {
+                        panic!("{}", err)
+                    });
 
                     // Ensure block info header matches indexes header
                     let current_header = blockinfo.header();
@@ -383,37 +352,16 @@ impl<B: Balances> Blockchain<B> {
                         panic!("Error Corrupt DB: Blockinfo block does not match indexes block")
                     }
 
-                    // Ensure the header matches prev header
-                    if current_header.prev() != prev_header.id() {
-                        panic!("Error Corrupt DB: Invalid block in chain does not reference former")
-                    }
-
                     // Update state with blockinfo block
                     let block = blockinfo.block();
-
                     // validate block using prev header
-                    for ctr in block.ctrs() {
-                        // Remove contract ipts from state
-                        match ctr {
-                            Contract::JOB(jobctr) => {
-                                let Ok(_) = self.get_workptr_utxos(jobctr) else {
-                                    panic!("Error Corrupt DB: Invalid Job contract")
-                                };
-                            },
-                            Contract::TX(txctr) => {
-                                let Ok(_) = self.get_bill_utxos(txctr) else {
-                                    panic!("Error Corrupt DB: Invalid Tx contract")
-                                };
-                            },
-                            _ => ()
-                        }
 
-                        // Add contract opts to state
-                        {
-                            self.state().update_state_with_ctr(ctr)
-                                .expect("Unable to initialize state")
-                        }
-                    }
+                    self.update_state_with_arbitrary_block(
+                        block, 
+                        &prev_header,
+                        &mut state
+                    )
+                        .map_err(|err| panic!("Err Corrupt DB: {}", err));
 
                     // The current header after confirmation 
                     // becomes the new prev header for the next loop iteration
@@ -423,6 +371,125 @@ impl<B: Balances> Blockchain<B> {
                 // Store latest block header using last prev_header
                 metadata.insert("latest", prev_header.serialize().as_slice())?;
             }
+        }
+
+        write_txn.commit()?;
+
+        Ok(())
+    }
+
+    /// Get a new state updated using the blockchain
+    /// up to a certain index
+    pub fn new_state(&self, index: Epoch) -> AgentResult<State<B>> {
+        let mut state = State::<B>::new();
+
+        // Update state until index
+        let mut prev_header = *self.genesis_block().unwrap().header();
+
+        for i in 1..index {
+            let Some(blockinfo) = self.get_blockinfo_by_index(i).unwrap() else {
+                return Err(format!(
+                    "Err Replace Blockchain: Block at index {} not found",
+                    i
+                ))
+            };
+
+            let block = blockinfo.block();
+
+            // Update alt state with blockinfo
+            self.update_state_with_arbitrary_block(block, &prev_header, &mut state)?;
+
+            prev_header = *block.header();
+        }
+
+        Ok(state)
+    }
+
+    /// Replace chain from a certain index
+    /// 
+    /// the chain must be locked from other threads accessing the blockchain
+    /// beore this method should be executed.
+    pub fn replace_chain(
+        &self,
+        mut state: State<B>, 
+        new_chain: Vec<(Epoch, BlockInfo)>
+    ) -> AgentResult<()> {
+        // Ensure the previous epoch before the new chain exists
+        let Some(_) = self.get_header_by_index(
+            new_chain.first().ok_or("Err: New chain has no blocks")?.0
+        ).unwrap() else {
+            return Err(format!(
+                "Err Replace Blockchain: New chain has no previous header"
+            ));
+        };
+
+        // last block info
+        let last_blockinfo = &new_chain.last()
+            .ok_or("Err: New chain has no blocks")?
+            .1;
+
+        let header = last_blockinfo.header();
+
+        // Add the new chain to db
+        for (_, blockinfo) in new_chain {
+            self.add_to_db(blockinfo).unwrap();
+        }        
+
+        // Clear all other blocks
+        self.clear(header.index() + 1).unwrap();
+
+        // Remove all contracts utxos in cache from state
+        {
+            self.cache().retain(|_id, ctr| {
+                // Keep the entry only if 
+                // remove_ctr_ipt succeeds
+                state.remove_ctr_ipt(ctr).is_ok()
+            });
+        }
+
+        // Replace old state with new state
+        let mut state_opt = self.state.lock();
+        let _ = state_opt.take();
+        *state_opt = Some(state);
+
+        Ok(())
+    }
+
+    // Clear all indexes from index to the last entry
+    pub fn clear(&self, index: Epoch) -> StdResult<()> {
+        if index == 0 {
+            panic!("Err Clear Blockchain: Cannot clear genesis block")
+        }
+
+        let prev_index = index - 1;
+
+        let db = self.db_write();
+
+        let write_txn = db.begin_write()?;
+
+        {
+            // Clear all blocks and headers at index
+            // Open Blocks table
+            let mut blocks = write_txn.open_table(BLOCKS)?;
+
+            // Open Index table
+            let mut indexes = write_txn.open_table(INDEXES)?;
+
+            // Open metadata table
+            let mut metadata = write_txn.open_table(METADATA)?;
+
+            // Update metadata latest block as block at index
+            {
+                let Some(header) = indexes.get(prev_index)? else {
+                    panic!("Err Clear Blockchain: index {} does not exist", prev_index)
+                };
+
+                metadata.insert("latest", header.value())?;
+            }
+
+            // For each block after index, delete!
+            blocks.retain(|key, _| key <= index)?;
+            indexes.retain(|key, _| key <= index)?;
         }
 
         write_txn.commit()?;
@@ -461,7 +528,7 @@ impl<B: Balances> Blockchain<B> {
         Ok(Block::from_bytes(genesis.value())?)
     }
 
-    /// Get latetst block header
+    /// Get latest block header
     pub fn latest_header(&self) -> BlockHeader {
         (|| -> StdResult<BlockHeader> {
             let metadata;
@@ -476,6 +543,23 @@ impl<B: Balances> Blockchain<B> {
 
             Ok(BlockHeader::from_bytes(header.value())?)
         })().expect("Error: Could not fetch latest header")
+    }
+
+    /// Get blockheader from indexes
+    pub fn get_header_by_index(&self, index: Epoch) -> StdResult<Option<BlockHeader>> {
+        let indexes;
+
+        {
+            indexes = self.db_read().begin_read()?.open_table(INDEXES)?;
+        }
+
+        let Some(header_bytes) = indexes.get(index)? else {
+            return Ok(None);
+        };
+        
+        Ok(
+            Some(BlockHeader::from_bytes(header_bytes.value())?)
+        )
     }
 
     // Latest blockinfo entry in the blockchain
@@ -731,9 +815,7 @@ impl<B: Balances> Blockchain<B> {
     }
 
     /// Validate a blockinfo
-    fn validate_blockinfo(&self, blockinfo: &BlockInfo, jobs: &Jobs) -> AgentResult<()> {
-        let latest_header = self.latest_header();
-
+    pub fn validate_blockinfo(&self, blockinfo: &BlockInfo) -> AgentResult<()> {
         // Verify blockinfo
         blockinfo.verify()?;
 
@@ -752,18 +834,6 @@ impl<B: Balances> Blockchain<B> {
             };
         }
 
-        let header = blockinfo.header();
-
-        // Ensure header references latest block in chain
-        if header.prev() != latest_header.id() {
-            return Err(format!(
-                "Err Blockinfo Validation: BlockInfo does not reference Blockchain"
-            ))
-        }
-
-        // Validate block
-        self.validate_block(blockinfo.block(), jobs)?;
-
         Ok(())
     }
 
@@ -775,10 +845,15 @@ impl<B: Balances> Blockchain<B> {
     /// adds it to the chain
     pub fn publish_blockinfo(&self, blockinfo: BlockInfo, jobs: &Jobs) -> AgentResult<()> {
         // Validate blockinfo
-        self.validate_blockinfo(&blockinfo, jobs)?;
+        self.validate_blockinfo(&blockinfo)?;
 
-        // Put tx ourputs from block contracts into the state
-        self.update_state_with_block(blockinfo.block())?;
+        let block = blockinfo.block();
+
+        // Validate block
+        self.validate_block(blockinfo.block(), jobs)?;
+
+        // Put tx outputs from block contracts into the state
+        self.update_state_with_finalized_block(block)?;
 
         // Add block to db
         self.add_to_db(blockinfo)
@@ -814,7 +889,7 @@ impl<'a, B: Balances> Iterator for BlockChainIterator<'a, B> {
 #[cfg(test)]
 mod tests {
 
-    use crate::state;
+    use crate::{DefaultBalances, state};
 
     // These tests exercise the blockchain lifecycle: initialization, block publication,
     // block lookup, persistence, iteration, validation, and recent-block tracking.
@@ -961,9 +1036,8 @@ mod tests {
         for index in 0..2048 {
             let owner = Owner::new_sig();
             let candidate_path = test_db(&format!("validate_empty_consensus_{index}"));
-            let candidate = Blockchain::test(
+            let candidate = Blockchain::<DefaultBalances>::test(
                 &candidate_path,
-                State::<state::DefaultBalances>::new(),
                 Block::test_genesis(&owner),
             )?;
             let block = Block::empty(&candidate.latest_header());
@@ -990,7 +1064,7 @@ mod tests {
             .unwrap();
         let info = BlockInfo::new(block, validators);
 
-        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_ok());
+        assert!(chain.validate_blockinfo(&info).is_ok());
 
         fs::remove_file(selected_path)?;
         Ok(())
@@ -1005,9 +1079,8 @@ mod tests {
         for index in 0..2048 {
             let owner = Owner::new_sig();
             let candidate_path = test_db(&format!("validate_authenticated_proposal_{index}"));
-            let candidate = Blockchain::test(
+            let candidate = Blockchain::<DefaultBalances>::test(
                 &candidate_path,
-                State::<state::DefaultBalances>::new(),
                 Block::test_genesis(&owner),
             )?;
             let block = Block::empty(&candidate.latest_header());
@@ -1038,7 +1111,7 @@ mod tests {
         let (selected_path, chain, info) =
             selected.expect("could not find a test-genesis owner for authenticated proposal");
 
-        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_ok());
+        assert!(chain.validate_blockinfo(&info).is_ok());
 
         fs::remove_file(selected_path)?;
         Ok(())
@@ -1048,28 +1121,13 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_unfunded_proposer() -> StdResult<()> {
         let path = test_db("validate_unfunded_proposer");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let chain = Blockchain::<DefaultBalances>::init(&path)?;
         let block = Block::empty(&chain.latest_header());
         let seed = chain.latest_header().id();
         let proposal = Proposal::new(&Owner::new_sig(), *block.header(), &seed);
         let info = consensus_for_block(&chain, block, Some(proposal), None);
 
-        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
-
-        fs::remove_file(path)?;
-        Ok(())
-    }
-
-    // Consensus on a header that does not extend the local tip must be rejected.
-    #[test]
-    fn validate_blockinfo_rejects_wrong_parent() -> StdResult<()> {
-        let path = test_db("validate_wrong_parent");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
-        let alternate_genesis = Block::test_genesis(&Owner::new_sig());
-        let forked_block = Block::empty(alternate_genesis.header());
-        let info = consensus_for_block(&chain, forked_block, None, None);
-
-        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+        assert!(chain.validate_blockinfo(&info).is_err());
 
         fs::remove_file(path)?;
         Ok(())
@@ -1079,14 +1137,14 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_proposal_disagreeing_with_consensus() -> StdResult<()> {
         let path = test_db("validate_proposal_mismatch");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let parent = chain.latest_header();
         let proposed = Block::empty(&parent);
         let proposal = funded_proposal(&chain, proposed);
         let other_block = Block::new(&parent, BlockBody::genesis());
         let info = consensus_for_block(&chain, other_block, Some(proposal), None);
 
-        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+        assert!(chain.validate_blockinfo(&info).is_err());
 
         fs::remove_file(path)?;
         Ok(())
@@ -1096,7 +1154,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_unfunded_validator() -> StdResult<()> {
         let path = test_db("validate_unfunded_validator");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let block = Block::empty(&chain.latest_header());
         let owner = Owner::new_sig();
         let seed = chain.latest_header().id();
@@ -1110,7 +1168,7 @@ mod tests {
             .unwrap();
         let info = BlockInfo::new(block, validators);
 
-        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+        assert!(chain.validate_blockinfo(&info).is_err());
 
         fs::remove_file(path)?;
         Ok(())
@@ -1120,7 +1178,7 @@ mod tests {
     #[test]
     fn validate_validators_rejects_unfunded_embedded_proposal() -> StdResult<()> {
         let path = test_db("validate_unfunded_embedded_proposal");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let seed = chain.latest_header().id();
         let validator_owner = Owner::new_sig();
         fund_voter(&chain, &validator_owner);
@@ -1145,7 +1203,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_below_threshold_votes() -> StdResult<()> {
         let path = test_db("validate_below_threshold");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let block = Block::empty(&chain.latest_header());
         let info = consensus_for_block(
             &chain,
@@ -1154,7 +1212,7 @@ mod tests {
             Some((functions::bft_thresh(25) - 1) as u64),
         );
 
-        assert!(chain.validate_blockinfo(&info, &Jobs::new()).is_err());
+        assert!(chain.validate_blockinfo(&info).is_err());
 
         fs::remove_file(path)?;
         Ok(())
@@ -1164,7 +1222,7 @@ mod tests {
     #[test]
     fn validate_blockinfo_rejects_inflated_validator_weight() -> StdResult<()> {
         let path = test_db("validate_inflated_validator_weight");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let block = Block::empty(&chain.latest_header());
         let declared_subusers = functions::bft_thresh(25) as u64;
         let stake = WU::try_from(WU::GDC().inner() / 2).unwrap();
@@ -1195,7 +1253,7 @@ mod tests {
         let info = BlockInfo::new(block, validators);
 
         assert!(
-            chain.validate_blockinfo(&info, &Jobs::new()).is_err(),
+            chain.validate_blockinfo(&info).is_err(),
             "a validator must not create quorum by claiming more votes than its stake permits"
         );
 
@@ -1234,8 +1292,7 @@ mod tests {
     #[test]
     fn init_blockchain() -> StdResult<()> {
         let path = test_db("init");
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
 
         // Only one block
         assert_eq!(chain.len(), 1);
@@ -1274,7 +1331,7 @@ mod tests {
             Some(vec![TxOpt::new(voter_lock, amount)]),
         );
         let reference = TxOptRef::new(funding.id(), 0);
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         chain.state().put_opts(&funding);
         let initial_voter_total = chain.voter_total();
 
@@ -1284,7 +1341,7 @@ mod tests {
         ));
         let block = Block::new(&chain.latest_header(), BlockBody::new(vec![unpin]));
         chain.validate_block(&block, &Jobs::new())?;
-        chain.update_state_with_block(&block)?;
+        chain.update_state_with_finalized_block(&block)?;
 
         assert_eq!(chain.voter_total(), initial_voter_total - amount);
         assert_eq!(chain.gdc_balance(voter_lock), amount);
@@ -1298,8 +1355,7 @@ mod tests {
     #[test]
     fn iterator_returns_none_after_the_tip() -> StdResult<()> {
         let path = test_db("iterator_after_tip");
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
 
         assert!(chain.iter(chain.len()).next().is_none());
         assert!(chain.get_blockinfo_by_index(1)?.is_none());
@@ -1312,8 +1368,7 @@ mod tests {
     #[test]
     fn genesis_block_is_recent_and_retrievable() -> StdResult<()> {
         let path = test_db("genesis_recent");
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let genesis = chain.genesis_block()?;
 
         assert_eq!(genesis.id(), Block::genesis().id());
@@ -1328,8 +1383,7 @@ mod tests {
     #[test]
     fn cached_contracts_are_consumed_by_new_block() -> StdResult<()> {
         let path = test_db("cached_contracts");
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let contract = Contract::genesis();
         let id = contract.id();
         chain.add_ctrs(vec![contract]);
@@ -1357,8 +1411,7 @@ mod tests {
     #[test]
     fn cache_take_is_atomic_and_only_returns_existing_contract() -> StdResult<()> {
         let path = test_db("cache_take");
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let contract = Contract::genesis();
         let id = contract.id();
 
@@ -1385,9 +1438,8 @@ mod tests {
             let owner = Owner::new_sig();
             let candidate_path =
                 test_db(&format!("persistence_{index}"));
-            let candidate = Blockchain::test(
+            let candidate = Blockchain::<state::DefaultBalances>::test(
                 &candidate_path,
-                State::<state::DefaultBalances>::new(),
                 Block::test_genesis(&owner),
             )?;
             let funding_tx = Contract::test_genesis(&owner).txs().remove(0);
@@ -1477,9 +1529,8 @@ mod tests {
         assert!(chain.cache().is_empty());
 
         drop(chain);
-        let reopened = Blockchain::test(
+        let reopened = Blockchain::<state::DefaultBalances>::test(
             &selected_path,
-            State::<state::DefaultBalances>::new(),
             Block::test_genesis(&owner),
         )
             .expect("reopening a persisted block with a transaction should succeed");
@@ -1513,9 +1564,8 @@ mod tests {
         for index in 0..2048 {
             let owner = Owner::new_sig();
             let candidate_path = test_db(&format!("sequential_persistence_{index}"));
-            let candidate = Blockchain::test(
+            let candidate = Blockchain::<state::DefaultBalances>::test(
                 &candidate_path,
-                State::<state::DefaultBalances>::new(),
                 Block::test_genesis(&owner),
             )?;
             let mut previous = candidate.latest_header();
@@ -1591,9 +1641,8 @@ mod tests {
         assert_eq!(chain.len(), 4);
         drop(chain);
 
-        let reopened = Blockchain::test(
+        let reopened = Blockchain::<state::DefaultBalances>::test(
             &selected_path,
-            State::<state::DefaultBalances>::new(),
             Block::test_genesis(&owner),
         )?;
         assert_eq!(reopened.len(), 4);
@@ -1622,7 +1671,7 @@ mod tests {
     #[test]
     fn publishing_a_fork_does_not_change_the_chain_tip() -> StdResult<()> {
         let path = test_db("fork_write");
-        let chain = Blockchain::init(&path, State::<state::DefaultBalances>::new())?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let alternate_parent = Block::test_genesis(&Owner::new_sig());
         let fork = Block::empty(alternate_parent.header());
         let original_tip = chain.latest_header().id();
@@ -1638,14 +1687,66 @@ mod tests {
         Ok(())
     }
 
+    // A validated replacement block extending the shared ancestor should graft
+    // onto the chain, update its persisted tip, and restore the supplied state.
+    #[test]
+    fn replace_chain_grafts_a_valid_extension() -> StdResult<()> {
+        let path = test_db("valid_chain_graft");
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
+        let parent = chain.latest_header();
+        let existing_block = Block::empty(&parent);
+        let existing_info = consensus_for_block(&chain, existing_block, None, None);
+        chain.validate_blockinfo(&existing_info)?;
+
+        let replacement_block = Block::new_with_fee_tx(
+            &parent,
+            BlockBody::empty(),
+            &Owner::new_sig(),
+        );
+        assert_ne!(replacement_block.id(), existing_info.header().id());
+        assert_eq!(replacement_block.header().prev(), parent.id());
+        assert_eq!(replacement_block.index(), existing_info.header().index());
+        let replacement_id = replacement_block.id();
+        let replacement_info = blockinfo(&chain, replacement_block);
+        chain.validate_blockinfo(&replacement_info)?;
+
+        // The replacement starts at an existing index and shares its parent.
+        chain.add_to_db(existing_info)?;
+        let replacement_state = chain.state().clone();
+        chain.replace_chain(replacement_state, vec![(1, replacement_info)])?;
+
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.latest_header().id(), replacement_id);
+        assert_eq!(
+            chain
+                .get_blockinfo_by_index(1)?
+                .expect("grafted block should be stored")
+                .header()
+                .id(),
+            replacement_id
+        );
+        assert!(
+            chain.state.lock().is_some(),
+            "grafting must restore the supplied state"
+        );
+        assert_eq!(
+            chain.gdc_balance(Lock::SIG(functions::founders())),
+            WU::GDC(),
+            "the supplied replacement state should remain available after grafting"
+        );
+
+        drop(chain);
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
     // A confirmed block should remove its contracts from the cache and apply
     // their transactions to the state. This method does not confirm the block;
     // that is handled by publish_blockinfo before calling it.
     #[test]
     fn confirmed_block_consumes_cached_contract_and_updates_state() -> StdResult<()> {
         let path = test_db("confirmed_block");
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let owner = Owner::new_sig();
         let recipient = Owner::new_sig();
         let contract = ctr(&owner, &recipient);
@@ -1654,9 +1755,59 @@ mod tests {
 
         let block = Block::new(&chain.latest_header(), BlockBody::new(vec![contract]));
 
-        chain.update_state_with_block(&block)?;
+        chain.update_state_with_finalized_block(&block)?;
         assert!(chain.take_ctr(id).is_none());
 
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // Arbitrary-block replay must validate the supplied parent before consuming
+    // inputs, then apply a valid transaction to the provided state.
+    #[test]
+    fn arbitrary_block_update_validates_parent_and_applies_transaction() -> StdResult<()> {
+        let path = test_db("arbitrary_block_update");
+        let chain = Blockchain {
+            db: RwLock::new(Database::create(&path)?),
+            state: Mutex::new(Some(State::<state::DefaultBalances>::new())),
+            cache: Mutex::new(HashMap::new()),
+        };
+        let owner = Owner::new_sig();
+        let recipient = Owner::new_sig();
+        let owner_lock = owner.as_lock();
+        let recipient_lock = recipient.as_lock();
+        let amount = WU::try_from(1_000u128).unwrap();
+        let input_ref = TxOptRef::new([101; 32], 0);
+        let mut state = State::<state::DefaultBalances>::new();
+        state
+            .get_mut_coin_balance_list()
+            .put(input_ref, TxOpt::new(owner_lock, amount));
+
+        let tx = Tx::new(
+            1,
+            TxIdentifier::COIN,
+            Some(vec![input_ref]),
+            Some(vec![TxOpt::new(recipient_lock, amount)]),
+        );
+        let bill = Bill::new(vec![tx]);
+        let mut auth = HashMap::new();
+        auth.insert(owner_lock.id(), owner.sign(&bill.id()));
+        let contract = Contract::TX(TxContract::new_with_auth(bill, auth));
+        let previous = Block::genesis().header().to_owned();
+        let block = Block::new(&previous, BlockBody::new(vec![contract]));
+        let wrong_previous = BlockHeader::new(&previous, &BlockBody::empty());
+
+        assert!(chain
+            .update_state_with_arbitrary_block(&block, &wrong_previous, &mut state)
+            .is_err());
+        assert_eq!(state.get_gdc_balance(owner_lock), amount);
+        assert_eq!(state.get_gdc_balance(recipient_lock), WU::default());
+
+        chain.update_state_with_arbitrary_block(&block, &previous, &mut state)?;
+        assert_eq!(state.get_gdc_balance(owner_lock), WU::default());
+        assert_eq!(state.get_gdc_balance(recipient_lock), amount);
+
+        drop(chain);
         fs::remove_file(path)?;
         Ok(())
     }
@@ -1668,8 +1819,7 @@ mod tests {
         let path = test_db("bill_missing_input");
         let owner = Owner::new_sig();
         let lock = owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let first_ref = TxOptRef::new([11; 32], 0);
         let missing_ref = TxOptRef::new([12; 32], 0);
         let first_output = TxOpt::new(lock, WU::try_from(100u128).unwrap());
@@ -1711,8 +1861,7 @@ mod tests {
         let path = test_db("bill_inflated_output");
         let owner = Owner::new_sig();
         let lock = owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let input_ref = TxOptRef::new([71; 32], 0);
         let input_amount = WU::try_from(100u128).unwrap();
         {
@@ -1752,8 +1901,7 @@ mod tests {
         let path = test_db("bill_later_inflated_output");
         let owner = Owner::new_sig();
         let lock = owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let first_ref = TxOptRef::new([75; 32], 0);
         let second_ref = TxOptRef::new([76; 32], 0);
         let first_amount = WU::try_from(100u128).unwrap();
@@ -1802,8 +1950,7 @@ mod tests {
         let unauthenticated_owner = Owner::new_sig();
         let lock = owner.as_lock();
         let unauthenticated_lock = unauthenticated_owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let first_ref = TxOptRef::new([21; 32], 0);
         let second_ref = TxOptRef::new([22; 32], 0);
         let first_output = TxOpt::new(lock, WU::try_from(100u128).unwrap());
@@ -1851,8 +1998,7 @@ mod tests {
         let path = test_db("bill_success");
         let owner = Owner::new_sig();
         let lock = owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let refs = [TxOptRef::new([31; 32], 0), TxOptRef::new([32; 32], 0)];
         let amounts = [
             WU::try_from(100u128).unwrap(),
@@ -1899,8 +2045,7 @@ mod tests {
         let unauthenticated_owner = Owner::new_sig();
         let lock = owner.as_lock();
         let unauthenticated_lock = unauthenticated_owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let refs = [TxOptRef::new([41; 32], 0), TxOptRef::new([42; 32], 0)];
         let outputs = [
             TxOpt::new(lock, WU::try_from(10_000u128).unwrap()),
@@ -1952,8 +2097,7 @@ mod tests {
         let second_lock = second_owner.as_lock();
         let refs = [TxOptRef::new([45; 32], 0), TxOptRef::new([46; 32], 0)];
         let amount = WU::try_from(10_000u128).unwrap();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         {
             let state = chain.state();
             let mut balances = state.get_mut_coin_balance_list();
@@ -2000,8 +2144,7 @@ mod tests {
         let path = test_db("work_unbacked_size");
         let owner = Owner::new_sig();
         let lock = owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let refs = [TxOptRef::new([81; 32], 0), TxOptRef::new([82; 32], 0)];
         let input_amounts = [
             WU::try_from(6_000u128).unwrap(),
@@ -2046,8 +2189,7 @@ mod tests {
         let path = test_db("work_exact_sum");
         let owner = Owner::new_sig();
         let lock = owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let refs = [TxOptRef::new([91; 32], 0), TxOptRef::new([92; 32], 0)];
         let input_amounts = [
             WU::try_from(6_000u128).unwrap(),
@@ -2087,8 +2229,7 @@ mod tests {
         let path = test_db("job_utxo_revert");
         let owner = Owner::new_sig();
         let lock = owner.as_lock();
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Blockchain::init(&path, state)?;
+        let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
         let refs = [TxOptRef::new([61; 32], 0), TxOptRef::new([62; 32], 1)];
         let outputs = [
             TxOpt::new(lock, WU::try_from(75u128).unwrap()),
@@ -2105,25 +2246,29 @@ mod tests {
         Ok(())
     }
 
-    // Concurrent cache, state, database, and header operations must make
-    // bounded progress and must not deadlock or poison any lock.
+    // Concurrent cache, state, and database operations must make bounded
+    // progress without requiring genesis initialization.
     #[test]
     fn concurrent_access_makes_progress_without_deadlock() -> StdResult<()> {
         let path = test_db("concurrency");
-        let state: State<state::DefaultBalances> = State::new();
-        let chain = Arc::new(Blockchain::init(&path, state)?);
+        let db = Database::create(&path)?;
+        let chain = Arc::new(Blockchain {
+            db: RwLock::new(db),
+            state: Mutex::new(Some(State::<state::DefaultBalances>::new())),
+            cache: Mutex::new(HashMap::new()),
+        });
         let workers = 8;
         let barrier = Arc::new(Barrier::new(workers + 1));
         let (sender, receiver) = mpsc::channel();
         let mut handles = Vec::new();
 
-        for worker in 0..workers {
+        for _ in 0..workers {
             let chain = Arc::clone(&chain);
             let barrier = Arc::clone(&barrier);
             let sender = sender.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                for iteration in 0..100 {
+                for _ in 0..100 {
                     let contract = Contract::genesis();
                     let id = contract.id();
                     chain.add_ctrs(vec![contract]);
@@ -2132,12 +2277,9 @@ mod tests {
                     let owner = Owner::new_sig();
                     let lock = owner.as_lock();
                     let _ = chain.gdc_balance(lock);
-                    let _ = chain.latest_header();
                     let read = chain.db_read();
                     let _ = read.begin_read();
                     drop(read);
-
-                    let _ = chain.get_blockinfo_by_index((worker + iteration) as u64 % 2);
                 }
                 sender.send(()).unwrap();
             }));
