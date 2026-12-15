@@ -54,9 +54,9 @@ pub const fn bft_thresh_from_max_wr_size(max: usize) -> usize {
     (2 * s) - 1
 }
 
-// Get vdf size by multiplying
-// the result of work_size divided by 10000 and
-// the result of vrf threshold divided by 2 to 256 power.
+/// Get vdf size by multiplying
+/// the result of work_size divided by 10000 and
+/// the result of vrf threshold divided by 2 to 256 power.
 pub fn vdf_difficulty(work_size: WU, vrf_threshold: VRF_T) -> u64 {
     // Divide by a value of 100000 to account for
     // difference between one cpu cycle and one VDF squaring

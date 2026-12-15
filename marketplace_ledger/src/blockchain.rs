@@ -383,8 +383,20 @@ impl<B: Balances> Blockchain<B> {
     pub fn new_state(&self, index: Epoch) -> AgentResult<State<B>> {
         let mut state = State::<B>::new();
 
+        // Update state with genesis
+        let genesis = self.genesis_block().unwrap();
+
+        // Update state with genesis block
+        // Each tx in genesis block
+        for ctr in genesis.ctrs() {
+            {
+                state.add_ctr_opt(ctr)
+                    .expect("Unable to initialize state with genesis block")
+            }
+        }
+
         // Update state until index
-        let mut prev_header = *self.genesis_block().unwrap().header();
+        let mut prev_header = *genesis.header();
 
         for i in 1..index {
             let Some(blockinfo) = self.get_blockinfo_by_index(i).unwrap() else {
@@ -899,6 +911,7 @@ mod tests {
         par_exec::{
             contract::voter::{Voter, VoterContract},
             Bill, ExecuteTime, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr,
+            work::WorkPtrIpts,
         },
         sync_final::{
             Proposal, Validated, voter::{Voter as SyncVoter, validator::ValidatedWR},
@@ -2063,7 +2076,10 @@ mod tests {
         let work = WorkPtr::new(
             [51; 32],
             WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
-            refs.to_vec(),
+            WorkPtrIpts {
+                utxos: refs.to_vec(),
+                size: WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
+            },
             lock,
             *Block::genesis().header(),
             ExecuteTime::NOW,
@@ -2108,7 +2124,10 @@ mod tests {
         let work = WorkPtr::new(
             [52; 32],
             WorkSize::build(amount + amount).unwrap(),
-            refs.to_vec(),
+            WorkPtrIpts {
+                utxos: refs.to_vec(),
+                size: WorkSize::build(amount + amount).unwrap(),
+            },
             first_lock,
             *Block::genesis().header(),
             ExecuteTime::NOW,
@@ -2161,7 +2180,10 @@ mod tests {
         let work = WorkPtr::new(
             [83; 32],
             WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
-            refs.to_vec(),
+            WorkPtrIpts {
+                utxos: refs.to_vec(),
+                size: WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
+            },
             lock,
             *Block::genesis().header(),
             ExecuteTime::NOW,
@@ -2206,7 +2228,10 @@ mod tests {
         let work = WorkPtr::new(
             [93; 32],
             WorkSize::build(WU::try_from(10_000u128).unwrap()).unwrap(),
-            refs.to_vec(),
+            WorkPtrIpts {
+                utxos: refs.to_vec(),
+                size: WorkSize::build(WU::try_from(10_000u128).unwrap()).unwrap(),
+            },
             lock,
             *Block::genesis().header(),
             ExecuteTime::NOW,

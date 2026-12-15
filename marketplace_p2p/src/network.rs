@@ -447,7 +447,7 @@ mod tests {
 
         for (request, request_id) in requests.into_iter().rev() {
             let response = match request {
-                NetworkRequest::GetBlockInfo(7) => NetworkResponse::BlockInfo(None),
+                NetworkRequest::GetBlockInfo(7) => NetworkResponse::NotFound,
                 NetworkRequest::GetBlock(id) if id == [42; 32] => NetworkResponse::NotFound,
                 other => panic!("unexpected request: {other:?}"),
             };
@@ -461,7 +461,7 @@ mod tests {
         .expect("requests did not complete after responses were sent");
         assert!(matches!(
             results.0.unwrap(),
-            Ok(NetworkResponse::BlockInfo(None))
+            Ok(NetworkResponse::NotFound)
         ));
         assert!(matches!(
             results.1.unwrap(),

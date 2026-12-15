@@ -1,7 +1,7 @@
-use std::{cmp::Ordering, collections::{HashMap, HashSet}, format};
+use std::{cmp::Ordering, collections::{HashMap, HashSet}};
 
-use marketplace_helpers::objects::{AgentResult, ID, IdHash};
-use marketplace_primitives::sync_final::{Block, BlockHeader, Proposal, Proposer};
+use marketplace_helpers::objects::{ID, IdHash};
+use marketplace_primitives::sync_final::{Block, Proposal, Proposer};
 use marketplace_wallet::voting::EXPECTED_VOTERS;
 
 pub struct ProposedBlock {

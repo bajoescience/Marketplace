@@ -12,7 +12,7 @@ use marketplace_primitives::{
 };
 
 use marketplace_helpers::{
-    functions, objects::{AgentResult, ID, IdHash},
+    functions, objects::{AgentResult, ID},
 };
 use marketplace_wallet::voting::EXPECTED_VOTERS;
 

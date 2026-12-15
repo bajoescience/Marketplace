@@ -301,7 +301,7 @@ pub mod tests {
     use marketplace_wallet::{Owner, crypto::Crypto};
 
     use crate::{
-        par_exec::{ExecuteTime, ResultInfo, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader},
+        par_exec::{ExecuteTime, ResultInfo, TxOptRef, work::WorkPtrIpts}, sync_final::{Block, BlockBody, BlockHeader},
     };
 
     use super::*;
@@ -322,10 +322,15 @@ pub mod tests {
 
     // WorkPtr
     pub fn workptr(owner: &Owner, blk_hdr: BlockHeader) -> WorkPtr {
+        let ipts =  WorkPtrIpts {
+            utxos: vec![TxOptRef::new([255u8; 32], 0)],
+            size: work_pay().1
+        };
+
         WorkPtr::new(
             dum_bytes(),
             work_pay().1,
-            vec![TxOptRef::new([255u8; 32], 0)],
+            ipts,
             owner.as_wr_lock(),
             blk_hdr,
             ExecuteTime::NOW,

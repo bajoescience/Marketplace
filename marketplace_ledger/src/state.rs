@@ -376,7 +376,7 @@ impl<B: Balances> State<B> {
                 |acc, (_, opt)| acc + opt.amount()
             );
 
-        if ipt_sum != jobctr.work().work_size().into() {
+        if ipt_sum != jobctr.work().ipts().size.into() {
             // Revert removed utxos
             self.revert_ref_opts(&job_tx, ref_opts, None);
             return Err(format!(

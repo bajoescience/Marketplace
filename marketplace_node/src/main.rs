@@ -4,10 +4,10 @@ use marketplace_core::Core;
 use marketplace_helpers::{
     functions, objects::{IdHash, StdResult, WU, WorkSize},
 };
-use marketplace_ledger::{Blockchain, DefaultBalances, State};
+use marketplace_ledger::{Blockchain, DefaultBalances};
 use marketplace_p2p::{NetworkMessage, ProtocolMessage, channel, network::MarketplaceNetwork};
 use marketplace_primitives::{
-    par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr}, sync_final::Block,
+    par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
 };
 use marketplace_wallet::{Owner};
 use tokio::sync::RwLock;
@@ -40,9 +40,6 @@ async fn main() -> StdResult<()> {
             eprintln!("Netwwork has stopped: {}", e)
         }
     });
-
-    // Utxo state
-    let state = State::<DefaultBalances>::new();
 
     // Node identity used to vote on blocks
     let owner = Owner::new_sig();
@@ -105,8 +102,12 @@ fn new_job(owner: &Owner, block: &Block) -> ProtocolMessage {
 
     let txs = block.body().ctrs().get(0).unwrap().txs();
     let tx = txs.get(0).unwrap();
+    let tx_opt = tx.opts().get(0).unwrap();
 
-    let ipts = vec![TxOptRef::new(tx.id(), 0)];
+    let ipts = WorkPtrIpts {
+        utxos: vec![TxOptRef::new(tx.id(), 0)],
+        size: WorkSize::build(tx_opt.amount()).unwrap()
+    };
     let remainder = owner.as_lock();
 
     let workptr = WorkPtr::new(
