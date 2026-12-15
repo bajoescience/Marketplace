@@ -10,7 +10,7 @@ use crate::helpers::objects::{ID, WorkAddr};
 use crate::par_exec::TxOptRef;
 use crate::sync_final::BlockHeader;
 use borsh::{BorshDeserialize, BorshSerialize};
-use marketplace_helpers::objects::WorkSize;
+use marketplace_helpers::objects::{WorkSize};
 use marketplace_wallet::Lock;
 
 /// When to start executing work
@@ -24,6 +24,13 @@ pub enum ExecuteTime {
 
     // Execute at specified time
     AT(u64),
+}
+
+// Store workptr ipts
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
+pub struct WorkPtrIpts {
+    pub utxos: Vec<TxOptRef>,
+    pub size: WorkSize,
 }
 
 /// # Work Pointer `WorkPtr`
@@ -82,7 +89,7 @@ pub struct WorkPtr {
     size: WorkSize,
 
     // Employer UTXOs
-    ipts: Vec<TxOptRef>,
+    ipts: WorkPtrIpts,
 
     // Remainder Account
     // to receive any remainder amount
@@ -143,7 +150,7 @@ impl WorkPtr {
     pub fn new(
         work_addr: ID,
         size: WorkSize,
-        ipts: Vec<TxOptRef>,
+        ipts: WorkPtrIpts,
         remainder: Lock,
         blk_hdr: BlockHeader,
         do_at: ExecuteTime,
@@ -170,7 +177,7 @@ impl WorkPtr {
     }
 
     // Inputs
-    pub fn ipts(&self) -> &Vec<TxOptRef> {
+    pub fn ipts(&self) -> &WorkPtrIpts {
         &self.ipts
     }
 
@@ -221,10 +228,14 @@ use super::*;
         let work_addr = [1u8; 32];
         let blk_hdr = *Block::genesis().header();
         let size = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
+        let ipts = WorkPtrIpts {
+            utxos: vec![TxOptRef::new([255; 32], 0)],
+            size
+        };
         let work_ptr = WorkPtr::new(
             work_addr,
             size,
-            vec![TxOptRef::new([255; 32], 0)],
+            ipts.clone(),
             owner.as_lock(),
             blk_hdr,
             ExecuteTime::AFTER(10),
@@ -232,7 +243,7 @@ use super::*;
 
         assert_eq!(work_ptr.work_addr(), &work_addr);
         assert_eq!(work_ptr.work_size().into(), size.into());
-        assert_eq!(work_ptr.ipts(), &vec![TxOptRef::new([255; 32], 0)]);
+        assert_eq!(&work_ptr.ipts().utxos, &ipts.utxos);
         assert_eq!(work_ptr.blk_hdr(), Block::genesis().header());
         assert!(matches!(work_ptr.do_at(), ExecuteTime::AFTER(10)));
     }

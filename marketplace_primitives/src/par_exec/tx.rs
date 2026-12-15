@@ -5,6 +5,7 @@ use std::{format, panic, vec};
 pub use io::{TxOpt, TxOptRef};
 use marketplace_wallet::Owner;
 
+use crate::par_exec::work::WorkPtrIpts;
 use crate::wallet::Lock;
 use crate::{
     Verify,
@@ -122,9 +123,10 @@ impl Tx {
     /// to the job owner after the Tx instance has been created
     pub fn from_contract(ver: u32, ctr: &JobContract) -> Self {
         // Employer input represented by TxOptRef
-        let ipts = ctr.work().ipts().clone();
-
-        let work_size = ctr.work().work_size();
+        let WorkPtrIpts {
+            size: ipts_size, 
+            utxos: ipts
+        } = ctr.work().ipts().clone();
 
         // Outputs
         // Only winning whiteroom members receive the pay
@@ -144,10 +146,10 @@ impl Tx {
         };
 
         // If spent is less than work size, send remainder back
-        if spent < work_size {
+        if spent < ipts_size {
             opts.push(TxOpt::new(
                 ctr.work().remainder(),
-                work_size.into() - spent.into(),
+                ipts_size.into() - spent.into(),
             ));
         }
 

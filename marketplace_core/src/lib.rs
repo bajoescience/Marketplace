@@ -40,7 +40,7 @@ use marketplace_helpers::objects::{AgentResult, EPOCH_DURATION, Epoch, ID, IdHas
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
 use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, message::{NetworkRequest, NetworkResponse}};
 use marketplace_primitives::{
-    Verify, par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
+    par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
         Block, BlockHeader, Proposal, Validated,  voter::{validator::ValidatedWR},
     },
 };
@@ -939,7 +939,7 @@ mod tests {
     use marketplace_primitives::{
         par_exec::{
             Bill, Contract, ExecuteTime, JobContract, Tx, TxContract, TxIdentifier, TxOpt,
-            TxOptRef, Whiteroom, WorkPtr,
+            TxOptRef, Whiteroom, WorkPtr, work::WorkPtrIpts,
         },
         sync_final::{
             blockinfo::BlockInfo, voter::Voter, Block, BlockBody, BlockHeader, Proposal,
@@ -1123,7 +1123,13 @@ mod tests {
         let work = WorkPtr::new(
             [address; 32],
             marketplace_helpers::objects::WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
-            vec![TxOptRef::new([255; 32], 0)],
+            WorkPtrIpts {
+                utxos: vec![TxOptRef::new([255; 32], 0)],
+                size: marketplace_helpers::objects::WorkSize::build(
+                    WU::try_from(10_000).unwrap(),
+                )
+                .unwrap(),
+            },
             owner.as_wr_lock(),
             *Block::genesis().header(),
             ExecuteTime::NOW,
@@ -1172,7 +1178,17 @@ mod tests {
         weight: u64,
         proposal: Option<Proposal>,
     ) -> BlockInfo {
-        let header = *block.header();
+        let seed = block.header().prev();
+        consensused_blockinfo_with_seed(core, block, weight, proposal, &seed)
+    }
+
+    fn consensused_blockinfo_with_seed(
+        core: &Core<DefaultBalances>,
+        block: Block,
+        weight: u64,
+        proposal: Option<Proposal>,
+        seed: &[u8],
+    ) -> BlockInfo {
         let mut validators = Whiteroom::<ValidatedWR, 33>::new();
         let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
         let candidate_stake =
@@ -1186,13 +1202,12 @@ mod tests {
             }
 
             let owner = Owner::new_sig();
-            let seed = header.prev();
-            let validated = Validated::new(&owner, proposal.clone(), &seed);
+            let validated = Validated::new(&owner, proposal.clone(), seed);
             let prospective_total =
                 with_chain(core, |chain| chain.voter_total() + candidate_stake);
             let actual_subusers =
                 marketplace_wallet::voting::subusers_count(
-                    validated.voter().get_vrf_opt(&seed).unwrap(),
+                    validated.voter().get_vrf_opt(seed).unwrap(),
                     candidate_stake,
                     prospective_total,
                 )
@@ -1474,6 +1489,113 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    // A valid peer fork should graft at the shared genesis and retain
+    // the state represented by that common ancestor.
+    #[test]
+    fn adopt_chain_grafts_valid_extension_and_preserves_genesis_state() {
+        let path = test_db("adopt_valid_extension");
+        let owner = Owner::new_sig();
+        let chain = Arc::new(RwLock::new(
+            Blockchain::test(&path, Block::test_genesis(&owner)).unwrap(),
+        ));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime_guard = runtime.enter();
+        let (network_handle, _inbound, network_channels) = channel::channels(16);
+        let mut commands = network_channels.outbound;
+        let core = Core::new(chain, owner.clone(), network_handle);
+        let genesis_header = with_chain(&core, |chain| chain.latest_header());
+        let local_block = Block::empty(&genesis_header);
+        let local_info = consensused_blockinfo(&core, local_block, 0, None);
+        with_chain_write(&core, |chain| chain.publish_blockinfo(local_info, &core.jobs))
+            .unwrap();
+
+        let peer_block = Block::new(
+            &genesis_header,
+            BlockBody::new(vec![Contract::TX(TxContract::new(Bill::new(Vec::new())))]),
+        );
+        let peer_header = *peer_block.header();
+        let validation_seed = with_chain(&core, |chain| chain.latest_header().id());
+        let proposal = (0..256)
+            .map(|_| Proposal::new(&owner, peer_header, &validation_seed))
+            .find(|proposal| {
+                with_chain(&core, |chain| chain.get_subusers(proposal.voter()))
+                    .is_ok_and(|subusers| subusers > 0)
+            })
+            .expect("could not construct a funded proposer for the peer chain");
+        let peer_info = consensused_blockinfo_with_seed(
+            &core,
+            peer_block,
+            0,
+            Some(proposal),
+            &validation_seed,
+        );
+        let adopt_core = Arc::clone(&core);
+
+        let result = runtime.block_on(async {
+            let adopt_task = tokio::spawn(async move {
+                let chain = adopt_core.chain.write().await;
+                adopt_core.adopt_chain(&chain, vec![3, 2, 1], 1).await
+            });
+
+            for (index, expected_header) in [(0, genesis_header), (1, peer_header)] {
+                let Some(NetworkCommand::Request {
+                    peer,
+                    request: NetworkRequest::GetBlockHeader(requested_index),
+                    reply,
+                }) = tokio::time::timeout(Duration::from_secs(2), commands.recv())
+                    .await
+                    .expect("chain adoption timed out waiting for a peer header")
+                else {
+                    std::panic!("chain adoption did not request peer header {index}");
+                };
+                assert_eq!(peer, vec![3, 2, 1]);
+                assert_eq!(requested_index, index);
+                reply
+                    .send(NetworkResponse::BlockHeader(expected_header))
+                    .unwrap();
+            }
+
+            let Some(NetworkCommand::Request {
+                peer,
+                request: NetworkRequest::GetBlockInfo(1),
+                reply,
+            }) = tokio::time::timeout(Duration::from_secs(2), commands.recv())
+                .await
+                .expect("chain adoption timed out waiting for block info")
+            else {
+                std::panic!("chain adoption did not request block info at the divergence");
+            };
+            assert_eq!(peer, vec![3, 2, 1]);
+            reply.send(NetworkResponse::BlockInfo(peer_info)).unwrap();
+
+            tokio::time::timeout(Duration::from_secs(2), adopt_task)
+                .await
+                .expect("chain adoption did not finish after receiving the replacement block")
+                .expect("chain adoption task panicked")
+        });
+
+        let adopted_tip = with_chain(&core, |chain| chain.latest_header().id());
+        let adopted_voter_total = with_chain(&core, |chain| chain.voter_total());
+        if let Some(task) = core.sync_final.lock().unwrap().take() {
+            task.abort();
+            runtime.block_on(async {
+                let _ = task.await;
+            });
+        }
+        fs::remove_file(path).unwrap();
+
+        assert!(result.is_ok(), "valid peer chain was not adopted: {result:?}");
+        assert_eq!(
+            adopted_tip,
+            peer_header.id()
+        );
+        assert_eq!(
+            adopted_voter_total,
+            WU::GDC(),
+            "adopting from genesis must preserve genesis balances"
+        );
+    }
+
     // The typed transaction message variant must dispatch to the bill handler.
     #[test]
     fn transaction_message_dispatches_to_bill_handler() {
@@ -1582,7 +1704,10 @@ mod tests {
         let work = WorkPtr::new(
             [71; 32],
             marketplace_helpers::objects::WorkSize::build(amount).unwrap(),
-            vec![reference],
+            WorkPtrIpts {
+                utxos: vec![reference],
+                size: marketplace_helpers::objects::WorkSize::build(amount).unwrap(),
+            },
             owner.as_lock(),
             *Block::genesis().header(),
             ExecuteTime::NOW,
@@ -1620,7 +1745,13 @@ mod tests {
                 WU::try_from(25_000).unwrap(),
             )
             .unwrap(),
-            vec![reference],
+            WorkPtrIpts {
+                utxos: vec![reference],
+                size: marketplace_helpers::objects::WorkSize::build(
+                    WU::try_from(25_000).unwrap(),
+                )
+                .unwrap(),
+            },
             owner.as_lock(),
             *Block::genesis().header(),
             ExecuteTime::NOW,
@@ -1653,7 +1784,10 @@ mod tests {
         let work = WorkPtr::new(
             [73; 32],
             marketplace_helpers::objects::WorkSize::build(input_amount).unwrap(),
-            vec![reference],
+            WorkPtrIpts {
+                utxos: vec![reference],
+                size: marketplace_helpers::objects::WorkSize::build(input_amount).unwrap(),
+            },
             owner.as_lock(),
             missing_header,
             ExecuteTime::NOW,
