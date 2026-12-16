@@ -10,80 +10,87 @@ use marketplace_primitives::{
     par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
 };
 use marketplace_wallet::{Owner};
-use tokio::sync::RwLock;
+use tokio::{runtime::Builder, sync::RwLock};
 
-#[tokio::main]
-async fn main() -> StdResult<()> {
-    let mut args = env::args();
+fn main() -> StdResult<()> {
+    let runtime = Builder::new_multi_thread()
+        .thread_stack_size(4 * 1024 * 1024)
+        .enable_all()
+        .build()?;
 
-    // Program name
-    args.next();
+    runtime.block_on(async {
+        let mut args = env::args();
 
-    // Host
-    let host: String = args.next().expect("Error: Provide a host");
+        // Program name
+        args.next();
 
-    // Get marketplace channels
-    let (network_handle, mut core_inbound, network_channels) = 
-        channel::channels(512);
+        // Host
+        let host: String = args.next().expect("Error: Provide a host");
 
-    // Create network
-    let mut network = MarketplaceNetwork::new(&host, None)?;
+        // Get marketplace channels
+        let (network_handle, mut core_inbound, network_channels) = 
+            channel::channels(512);
 
-    if &host != "9999" {
-        network.connect_peer("/ip4/127.0.0.1/tcp/9999")?
-    }
-    println!("\nMarketplace node is live\n");
+        // Create network
+        let mut network = MarketplaceNetwork::new(&host, None)?;
 
-    // Start network task
-    let network_task =tokio::spawn(async move {
-        if let Err(e) = network.run(network_channels).await {
-            eprintln!("Netwwork has stopped: {}", e)
+        if &host != "9999" {
+            network.connect_peer("/ip4/127.0.0.1/tcp/9999")?
         }
-    });
+        println!("\nMarketplace node is live\n");
 
-    // Node identity used to vote on blocks
-    let owner = Owner::new_sig();
-
-    // Test
-    let genesis_block = Block::test_genesis(&owner);
-
-    // Blockchain
-    let path = test_db("main");
-    let chain = Arc::new(RwLock::new(Blockchain::<DefaultBalances>::test(
-        &path, 
-        genesis_block.clone()
-    ).unwrap()));
-
-    let core = Core::new(Arc::clone(&chain), owner.clone(), network_handle);
-
-    while let Some(msg) = core_inbound.recv().await {
-        let core_clone = Arc::clone(&core);
-
-        // Handle multiple events in parallel
-        tokio::spawn(async move {
-            match msg {
-                NetworkMessage::Message { message, peer_id } => {
-                    if let Err(e) = core_clone.handle_message(message, peer_id).await {
-                        eprintln!("Message error: {}", e)
-                    }
-                },
-                NetworkMessage::Request { 
-                    req, 
-                    req_id,
-                    ..
-                } => {
-                    // TODO: Handle request
-                    if let Err(e) = core_clone.handle_request(req, req_id).await {
-                        eprintln!("{}", e)
-                    };
-                },
+        // Start network task
+        let network_task =tokio::spawn(async move {
+            if let Err(e) = network.run(network_channels).await {
+                eprintln!("Netwwork has stopped: {}\n", e)
             }
         });
-    }
 
-    network_task.abort();
+        // Node identity used to vote on blocks
+        let owner = Owner::new_sig();
 
-    Ok(())
+        // Test
+        let genesis_block = Block::test_genesis(&owner);
+
+        // Blockchain
+        let path = test_db("main");
+        let chain = Arc::new(RwLock::new(Blockchain::<DefaultBalances>::test(
+            &path, 
+            genesis_block.clone()
+        ).unwrap()));
+
+        let core = Core::new(Arc::clone(&chain), owner.clone(), network_handle);
+
+        while let Some(msg) = core_inbound.recv().await {
+            let core_clone = Arc::clone(&core);
+
+            // Handle multiple events in parallel
+            tokio::spawn(async move {
+                match msg {
+                    NetworkMessage::Message { message, peer_id } => {
+                        if let Err(e) = core_clone.handle_message(message, peer_id).await {
+                            eprintln!("Message error: {}\n", e)
+                        }
+                    },
+                    NetworkMessage::Request { 
+                        req, 
+                        req_id,
+                        ..
+                    } => {
+                        // TODO: Handle request
+                        if let Err(e) = core_clone.handle_request(req, req_id).await {
+                            eprintln!("{}\n", e)
+                        };
+                    },
+                }
+            });
+        }
+
+        network_task.abort();
+        let _ = network_task.await;
+
+        Ok(())
+    })
 }
 
 fn test_db(name: &str) -> PathBuf {

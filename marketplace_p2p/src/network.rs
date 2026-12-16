@@ -325,13 +325,16 @@ impl MarketplaceNetwork {
             NetworkCommand::Response { req_id, res } => {
                 // If channel exists, send response
                 if let Some(channel) = self.pending_responses.remove(&req_id) {
-                    self.swarm
+                    let result = self.swarm
                         .behaviour_mut()
                         .req_res
                         .send_response(
                             channel, 
                             res
-                        ).expect("Error: Response channel has closed");
+                        );
+                    if let Err(_) = result {
+                        eprintln!("Error: Response channel has closed")
+                    }
                 } else {
                     eprintln!("No pending response channel for request");
                 }

@@ -176,7 +176,7 @@ impl<B: Balances> VoterState<B> {
     pub fn voter_balance(&self, owner: Lock) -> AgentResult<WU> {
         let Lock::VOTER(_) = owner else {
             return Err(format!(
-                "Err: owner {} is not a Voter",
+                "Err Voter: owner {} is not a Voter",
                 functions::from_bytes(&owner.id())
             ))
         };

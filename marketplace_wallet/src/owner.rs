@@ -275,23 +275,23 @@ pub enum Lock {
 fn unlock(msg_id: &[u8], pubkey_hash: &[u8], sig: &[u8], pubkey: &[u8]) -> AgentResult<()> {
     // Validate pubkey
     if functions::hash(pubkey) != *pubkey_hash {
-        return Err(format!("Error: Public key does not match Stored hash"));
+        return Err(format!("Lock Error: Public key does not match Stored hash"));
     }
 
     // Convert SIG from bytes
     let Ok(sig) = Signature::from_bytes(sig) else {
-        return Err(format!("Error: Signature could not be fetched"));
+        return Err(format!("Lock Error: Signature could not be fetched"));
     };
 
     // Get verifying key from pubkey
     let Ok(verifying_key) = PublicKey::from_bytes(pubkey) else {
-        return Err(format!("Error: Public key error"));
+        return Err(format!("Lock Error: Public key error"));
     };
 
     let ctx = schnorrkel::signing_context(b"");
 
     let Ok(_) = verifying_key.verify(ctx.bytes(msg_id), &sig) else {
-        return Err(format!("Error: Could not verify key"));
+        return Err(format!("Lock Error: Could not verify key"));
     };
 
     Ok(())

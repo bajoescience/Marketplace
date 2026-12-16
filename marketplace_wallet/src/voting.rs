@@ -1,7 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::{
-    functions,
-    objects::{AgentResult, ID, WU},
+    functions, objects::{AgentResult, ID, IdHash, WU},
 };
 use schnorrkel::{
     PublicKey,
@@ -29,10 +28,13 @@ use crate::Owner;
 /// - Proposer
 ///
 /// - Validator
+/// 
+/// The validator variant stores the round index
+/// which indicates which round of validators is run
 #[derive(Debug, Clone, Copy, BorshSerialize, BorshDeserialize)]
 pub enum Role {
     Proposer,
-    Validator,
+    Validator(usize),
 }
 
 // VRF module for block voting
@@ -56,15 +58,11 @@ impl VotingProof {
 ///
 /// This function returns the VRF output and proof
 pub fn vrf(owner: &Owner, role: Role, seed: &[u8]) -> VotingProof {
-    // Input hash of seed and role into vrf construction
-    let role_string = match role {
-        Role::Proposer => String::from("proposer"),
-        Role::Validator => String::from("validator"),
-    };
+    let role_bytes = IdHash::serialize(&role);
 
-    let ctx = schnorrkel::signing_context(role_string.as_bytes());
+    let ctx = schnorrkel::signing_context(&role_bytes);
 
-    let trsc = ctx.bytes(&functions::seed(seed, role_string.as_bytes()));
+    let trsc = ctx.bytes(&functions::seed(seed, &role_bytes));
 
     // Generate proof
     let (io, proof, _) = owner.keypair().vrf_sign(trsc);
@@ -79,18 +77,15 @@ pub fn vrf(owner: &Owner, role: Role, seed: &[u8]) -> VotingProof {
 /// Get output of VRF after proving
 pub fn prove_vrf(voting_proof: &VotingProof, seed: &[u8], role: Role) -> AgentResult<ID> {
     let Ok(public) = PublicKey::from_bytes(&voting_proof.pk_bytes) else {
-        return Err(format!("Error: Public key is not valid"));
+        return Err(format!("Error Prove VRF: Public key is not valid"));
     };
 
     // Get Input of VRF
-    let role_string = match role {
-        Role::Proposer => String::from("proposer"),
-        Role::Validator => String::from("validator"),
-    };
+    let role_bytes = IdHash::serialize(&role);
 
-    let ctx = schnorrkel::signing_context(role_string.as_bytes());
+    let ctx = schnorrkel::signing_context(&role_bytes);
 
-    let trsc = ctx.bytes(&functions::seed(seed, role_string.as_bytes()));
+    let trsc = ctx.bytes(&functions::seed(seed, &role_bytes));
 
     // Verify vrf opt
     match public.vrf_verify(
@@ -99,7 +94,7 @@ pub fn prove_vrf(voting_proof: &VotingProof, seed: &[u8], role: Role) -> AgentRe
         &VRFProof::from_bytes(&voting_proof.vrf_proof).unwrap(),
     ) {
         Ok((vrf_io, _)) => Ok(functions::hash(vrf_io.as_output_bytes())),
-        Err(_) => Err(format!("Error: Could not verify VRF output")),
+        Err(_) => Err(format!("Error Prove VRF: Could not verify VRF output")),
     }
 }
 
@@ -134,7 +129,9 @@ pub fn subusers_count(vrf_opt: ID, user_amount: WU, total_currency: WU) -> Agent
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::assert_eq;
+
+use super::*;
 
     // The voting threshold should tolerate the configured BFT fault allowance.
     #[test]
@@ -148,15 +145,27 @@ mod tests {
         assert_ne!(vrf_hash, [0u8; 32]);
     }
 
+    // The voting threshold should reject seed with different rounds
+    #[test]
+    fn vrf_opt_different_for_rounds_for_validator_role() {
+        let owner = Owner::new_sig();
+        let seed = [11u8; 32];
+
+        let proof = vrf(&owner, Role::Validator(0), &seed);
+        let is_err = prove_vrf(&proof, &seed, Role::Validator(1)).is_err();
+
+        assert!(is_err)
+    }
+
     // A VRF proof generated for one role or seed should fail when checked in another context.
     #[test]
     fn vrf_verification_rejects_wrong_seed_or_role() {
         let owner = Owner::new_sig();
         let seed = [22u8; 32];
-        let proof = vrf(&owner, Role::Validator, &seed);
+        let proof = vrf(&owner, Role::Validator(0), &seed);
 
         assert!(prove_vrf(&proof, &seed, Role::Proposer).is_err());
-        assert!(prove_vrf(&proof, &[99u8; 32], Role::Validator).is_err());
+        assert!(prove_vrf(&proof, &[99u8; 32], Role::Validator(0)).is_err());
     }
 
     // A voter with no currency weight should receive no subuser votes.
@@ -194,7 +203,7 @@ mod tests {
     #[test]
     fn voting_proof_contains_owner_public_key() {
         let owner = Owner::new_sig();
-        let proof = vrf(&owner, Role::Validator, &[12; 32]);
+        let proof = vrf(&owner, Role::Validator(0), &[12; 32]);
 
         assert_eq!(proof.pk(), &owner.pk());
     }

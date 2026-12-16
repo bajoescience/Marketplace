@@ -20,13 +20,13 @@ pub type Epoch = u64;
 pub const EPOCH_DURATION: Epoch = 1000;
 
 /// Proposal and Validator waiting duration in milliseconds
-pub const VOTER_DURATION: Epoch = 60000;
+pub const VOTER_DURATION: Epoch = 30 * 1000;
 
 /// Expected whiteroom Size
-pub const CONTRACT_WHITEROOM_SIZE: usize = (3 * 1) + 1;
+pub const CONTRACT_WHITEROOM_SIZE: usize = (3 * 8) + 1;
 
 // VDF constant
-pub const VDF_CONSTANT: u128 = 100000;
+pub const VDF_CONSTANT: u128 = 100;
 
 // Define type of Work address
 pub type WorkAddr = ID;

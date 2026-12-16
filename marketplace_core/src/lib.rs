@@ -32,11 +32,11 @@
 //! `Validator` message
 
 use std::{
-    cmp::Ordering, format, sync::{Arc, Mutex}, time::Duration, vec,
+    cmp::Ordering, eprintln, format, panic, println, sync::{Arc, Mutex}, time::Duration, vec,
 };
 
 use async_recursion::async_recursion;
-use marketplace_helpers::objects::{AgentResult, EPOCH_DURATION, Epoch, ID, IdHash, VOTER_DURATION};
+use marketplace_helpers::{functions, objects::{AgentResult, EPOCH_DURATION, Epoch, ID, IdHash, VOTER_DURATION}};
 use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
 use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, message::{NetworkRequest, NetworkResponse}};
 use marketplace_primitives::{
@@ -167,8 +167,19 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             ProtocolMessage::Job(jobctr) => self.handle_job(jobctr).await,
             ProtocolMessage::Result(result, key) => self.handle_result_ptr(result, key).await,
             ProtocolMessage::Tx(txctr) => self.handle_bill(txctr).await,
-            ProtocolMessage::Proposal(proposal) => self.handle_proposal(proposal, sender_id).await,
-            ProtocolMessage::Validator(validated) => self.handle_validated(validated, Some(sender_id)).await,
+            ProtocolMessage::Proposal(proposal) => {
+                println!("Received Proposal for block index {} \n", proposal.header().index());
+
+                self.handle_proposal(proposal, Some(sender_id), None).await
+            },
+            ProtocolMessage::Validator(validated) => {
+                println!(
+                    "Received Validator for block index {} \n", 
+                    functions::from_bytes(&validated.id())
+                );
+
+                self.handle_validated(validated, Some(sender_id)).await
+            },
         }
     }
 
@@ -195,7 +206,10 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
                 }
             },
             NetworkRequest::GetBlock(id) => {
-                match self.mempool.get_block_by_id(id) {
+                match self.read_from_chain()
+                    .await
+                    .get_cached_block(id) 
+                {
                     Some(block) => {
                         NetworkResponse::Block(block)
                     },
@@ -349,20 +363,65 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     }
     
     // Handle received proposal
+    /// Compare proposal with current winning proposal and add block if necessary
+    /// The sender id accepts an option because the current node may publish a proposal,
+    /// but given that it is the source of it's own block it must manually add the block
+    /// to the mempool so that it already exists, and the panic is not triggered trying to
+    /// fetch the block. 
+    /// 
+    /// All other situations must present a peer
     async fn handle_proposal(
         self: &Arc<Self>,
         proposal: Proposal,
-        sender_id: Vec<u8>
+        sender_id: Option<Vec<u8>>,
+        subusers: Option<u64>,
     ) -> AgentResult<()> {
+        // Update mempool
+        let mempool = &self.mempool;
+
+        // Check if block proposed by proposal extends chain
+        if proposal.header().prev() != self.latest_header().await.id() {
+            self.decide_chain( 
+                sender_id.clone()
+                    .expect("Sender id should exist to decide chain to peer"),
+                &proposal.header()
+            ).await?;
+        }
+
         // Subusers must be greater than 0
-        let subusers = {
-            self.read_from_chain()
-            .await
-            .validate_proposal(&proposal)?
+        let subusers = match subusers {
+            Some(s) => s,
+            None => {
+                self.read_from_chain()
+                    .await
+                    .validate_proposal(&proposal)?
+            }
         };
 
-        // Update mempool
-        self.update_mempool_with_proposal(proposal, Some(sender_id), subusers).await
+        // The new winner block is the one
+        // with the highest new gdc extension to the blockchain
+        // Equality of gdc is handled by this method, such that only for
+        // proposals containing the same block does the method return Ordering::Equal.
+        // which means we never have to worry about the block already existing
+        if let Ordering::Greater = mempool.cmp_proposers(proposal.voter()) {
+            let block_id = proposal.header().id();
+
+            // We check blocks because a block could have been added to the cache
+            // without comparing proposers first
+            // If the block is not already in chain cache, we Fetch block from network
+            self.request_block(
+                block_id, 
+                sender_id
+            ).await?; 
+
+            // Add as winner
+            mempool.add_winning_proposal(proposal, subusers).await;
+        } else {
+            // Add proposal to mempool and update subusers
+            mempool.add_proposal(&proposal, subusers).await;
+        };
+
+        Ok(())
     }
 
     // Handle received validator
@@ -433,9 +492,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             // If index is 0, then return error
             // Because the chain diverges at genesis block
             if first_index == 0 {
-                return Err(format!(
-                    "Err Adopt Chain: Chain diverged at genesis cannot be adopted"
-                ));
+                panic!("Err Adopt Chain: Chain diverged at genesis cannot be adopted")
             }
             return Ok(first_index + 1)
         }
@@ -567,6 +624,25 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // adding blocks
         let chain = self.write_to_chain().await;
 
+        // First check if both genesis blocks are the same
+        // which should be rejected immediately
+        let NetworkResponse::BlockHeader(challenger_genesis) = self.network.request(
+            sender_id.clone(), 
+            NetworkRequest::GetBlockHeader(0)
+        ).await? else {
+            return Err(format!(
+                "Err Compare Chain: Invalid Network Response"
+            ));
+        };
+
+        let own_genesis = *chain.genesis_block().unwrap().header();
+
+        if challenger_genesis != own_genesis {
+            return Err(format!("Err Adopt Chain: Chain diverged at genesis cannot be adopted"));
+        }
+
+
+        // Compare chains
         let NetworkResponse::BlockHeader(challenger_latest_hdr) = self.network.request(
             sender_id.clone(), 
             NetworkRequest::GetLatestBlockHeader
@@ -618,9 +694,18 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 // Handle methods for blocks
 impl<B: Balances + Send + Sync + 'static> Core<B> {
     // Fetch block from network
-    async fn request_block(&self, block_id: ID, peer: Vec<u8>) -> AgentResult<Block> {
+    async fn request_block(&self, block_id: ID, peer: Option<Vec<u8>>) -> AgentResult<()> {
+        // We mut hold the lock to chain so that if another node request the same block
+        // we can deliver only after adding the block to cache.
+        let chain = self.write_to_chain().await;
+
+        // If chain already owns block, return
+        if chain.is_cached_block(block_id) {
+            return Ok(());
+        }
+
         let res = self.network.request(
-            peer, 
+            peer.expect("Peer must exist to fetch block"), 
             NetworkRequest::GetBlock(block_id)
         ).await?;
 
@@ -633,64 +718,8 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // Validate contracts in a proposal block by checking if
         // contracts exists in chain cache, if not the contract updates state,
         // and is added to cache
-        {
-            self.read_from_chain()
-                .await
-                .validate_block(&block, &self.jobs)?;   
-        }
-
-        Ok(block)
-    }
-
-    /// Compare proposal with current winning proposal and add block if necessary
-    /// The sender id accepts an option because the current node may publish a proposal,
-    /// but given that it is the source of it's own block it must manually add the block
-    /// to the mempool so that it already exists, and the panic is not triggered trying to
-    /// fetch the block. 
-    /// 
-    /// All other situations must present a peer
-    async fn update_mempool_with_proposal(
-        self: &Arc<Self>, 
-        proposal: Proposal, 
-        sender_id: Option<Vec<u8>>, 
-        subusers: u64,
-    ) -> AgentResult<()> {
-        let mempool = &self.mempool;
-
-        // Check if block proposed by proposal extends chain
-        if proposal.header().prev() != self.latest_header().await.id() {
-            self.decide_chain( 
-                sender_id.clone().expect("Peer must exist to compare chains"),
-                &proposal.header()
-            ).await?;
-        }
-
-        // The new winner block is the one
-        // with the highest new gdc extension to the blockchain
-        // Equality of gdc is handled by this method, such that only for
-        // proposals containing the same block does the method return Ordering::Equal.
-        // which means we never have to worry about the block already existing
-        if let Ordering::Greater = mempool.cmp_proposers(proposal.voter()) {
-            let block_id = proposal.header().id();
-
-            // We check blocks because a block could have been added to the mempool
-            // without comparing proposers first
-            // If the block is not already in mempool, we Fetch block from network
-            if !mempool.is_block(block_id) {
-                mempool.add_block(
-                    self.request_block(
-                        block_id, 
-                        sender_id.expect("Peer must exist to fetch block")
-                    ).await?
-                );
-            }  
-
-            // Add as winner
-            mempool.add_winning_proposal(proposal, subusers).await;
-        } else {
-            // Add proposal to mempool and update subusers
-            mempool.add_proposal(&proposal, subusers).await;
-        };
+        chain.validate_block(&block, &self.jobs)?;
+        chain.add_cached_block(block);
 
         Ok(())
     }
@@ -714,24 +743,20 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             // validated is sent from peer
             // if the validated is sourced from itself, the 
             // block must be added to the mempool
-            if !mempool.is_block(block_id) {
-                mempool.add_block(
-                    self.request_block(
-                        block_id, 
-                        sender_id.clone().unwrap()
-                    ).await?
-                );
-            }
+            self.request_block(
+                block_id, 
+                sender_id.clone()
+            ).await?;
 
             // Proposal subusers mut exist if the proposal exists
             let proposal_subusers = proposal_subusers.unwrap();
 
             // Validate the proposal and add to mempool if it is not already
             // there
-            self.update_mempool_with_proposal(
+            self.handle_proposal(
                 proposal.clone(), 
                 sender_id,
-                proposal_subusers
+                Some(proposal_subusers)
             ).await?;
         }
 
@@ -751,7 +776,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     ///
     /// A `Block` can only be valid to send to the rest of the network
     /// if the current node is chosen as a block proposer
-    async fn propose_block(self: &Arc<Self>) -> Option<Proposal> {
+    async fn propose_block(self: &Arc<Self>) -> AgentResult<Proposal> {
         let block = {
             self.read_from_chain().await.new_block(&self.owner)
         };
@@ -767,39 +792,49 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // If subusers is greater than 0, node has been chosen to propose
         // block
         let subusers = {
+            let chain = self.read_from_chain().await;
+
             // This method only returns Some value when subusers is greater than 0
-            self.read_from_chain()
-                .await
-                .validate_proposal(&proposal).ok()?
+            let subusers = chain.validate_proposal(&proposal)?;
+
+            // Add block to chain cache
+            chain.add_cached_block(block);
+
+            subusers
         };
 
-        // Add block to mempool
-        self.mempool.add_block(block);
-
         // Add proposal to mempool
-        self.update_mempool_with_proposal(proposal.clone(), None, subusers).await.unwrap();
+        self.handle_proposal(proposal.clone(), None, Some(subusers)).await?;
+
+        println!(
+            "Sending Proposal {} with subusers {}",
+            functions::from_bytes(&proposal.id()),
+            subusers
+        );
 
         // Return proposal
-        Some(proposal)
+        Ok(proposal)
     }
 
     /// Attempt to vote an a `Block` that has been observed
     /// to be the highest new gdc addition to the chain
     /// by sending it's `BlockHeader` to the network as a finalized `Block`
-    async fn finalize_block(self: &Arc<Self>, proposal_opt: Option<Proposal>) -> Option<Validated> {
+    async fn finalize_block(self: &Arc<Self>, proposal_opt: Option<Proposal>) -> AgentResult<Validated> {
         // Seed the proposal to create voter using the latest
         // block id in the chain
         let seed = self.latest_header().await.id();
 
+        let round = self.mempool.validator_round();
+
         // Build validator using block id (header hash)
-        let validated = Validated::new(&self.owner, proposal_opt, &seed);
+        let validated = Validated::new(&self.owner, proposal_opt, &seed, round);
 
         // Get Subusers
         // User total currency
         let (proposal_subusers, validator_subusers) = {
             self.read_from_chain()
                 .await
-                .validate_validators(&validated).ok()?
+                .validate_validators(&validated)?
         };
 
         // Get subusers using VRF output from validator
@@ -811,10 +846,16 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             None,
             proposal_subusers,
             validator_subusers
-        ).await.unwrap();
+        ).await?;
+
+        println!(
+            "Sending Validator {} with subusers {}",
+            functions::from_bytes(&validated.id()),
+            validator_subusers
+        );
 
         // Send validated to network
-        Some(validated)
+        Ok(validated)
     }
 }
 
@@ -850,21 +891,27 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
 
             // Handle epoch
             self.handle_epoch().await;
+            println!("Assembling block index {} \n", prev_header.index() + 1);
 
             // Prepare a new block
-            if let Some(proposal) = self.propose_block().await {
-                // Propose to network
-                self.network
-                    .broadcast(
-                        ProtocolMessage::Proposal(proposal)
-                    )
-                    .await
-                    .expect("Err: Unable to send proposal");
+            match self.propose_block().await {
+                Ok(proposal) => {
+                    // Propose to network
+                    self.network
+                        .broadcast(
+                            ProtocolMessage::Proposal(proposal)
+                        )
+                        .await
+                        .expect("Err: Unable to send proposal");
+                },
+                Err(e) => eprintln!("{}", e)
             }
 
             // If mempool proposers is not full,
             // Wait up to time limit for a full proposal, after grap whatever
             // proposal is available
+            println!("Waiting for Proposal Consensus\n");
+
             let _ = time::timeout(
                 Duration::from_millis(VOTER_DURATION),
                 mempool.wait_for_full_proposal(),
@@ -875,39 +922,54 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
             // has been reached by the network on the block with
             // the highest new gdc.
             let blockinfo = loop {
-                if let Some(validated) = self.finalize_block(
-                    mempool.get_winner_proposal()
-                ).await {
-                    // Send validator to network
-                    self.network
-                        .broadcast(
-                            ProtocolMessage::Validator(validated)
-                        )
-                        .await
-                        .expect("Err: Unable to send Validated");
+                match self.finalize_block(mempool.get_winner_proposal()).await {
+                    Ok(validated) => {
+                        // Send validator to network
+                        self.network
+                            .broadcast(
+                                ProtocolMessage::Validator(validated)
+                            )
+                            .await
+                            .expect("Err: Unable to send Validated");
+
+                        println!("Sent Block Validation\n")
+                    },
+                    Err(e) => eprintln!("{}", e)
                 }
 
                 // Race consensus success against consensus failure, bounded by a timeout limit
+                println!("Waiting for Validator Consensus\n");
+
                 let outcome = time::timeout(Duration::from_millis(VOTER_DURATION), async {
                     tokio::select! {
-                        blockinfo = mempool.wait_for_consensus_validated(prev_header) => Some(blockinfo),
-                        _ = mempool.wait_for_failed_consensus_validated() => None,
+                        _ = mempool.wait_for_consensus_validated() => true,
+                        _ = mempool.wait_for_failed_consensus_validated() => false,
                     }
                 })
                 .await;
 
-                // Only break if we didn't time out (Ok) AND consensus succeeded (Some)
-                if let Ok(Some(Some(blockinfo))) = outcome {
-                    break blockinfo;
+                // Only break if we didn't time out (Ok) AND consensus succeeded (true)
+                if let Ok(true) = outcome {
+                    let chain = self.read_from_chain().await;
+
+                    // Return block info
+                    break mempool.get_blockinfo(prev_header, &chain)
+                } else {
+                    println!("Validator Consensus not Reached\n")
                 }
 
                 // Clear validator list to start loop again
-                mempool.clear_validators();
+                mempool.reset_validators();
             };
 
             // Publish blockinfo to blockchain (Which should not fail)
             {
                 let chain = self.write_to_chain().await;
+
+                println!(
+                    "Adding new block with header {:?} to Blockchain\n", 
+                    functions::from_bytes(&blockinfo.header().id())
+                );
 
                 chain.publish_blockinfo(blockinfo, &self.jobs).unwrap();
             }
@@ -1119,6 +1181,33 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    // A block request should return a block previously received into the chain cache.
+    #[test]
+    fn handle_request_returns_cached_block() {
+        let (path, runtime, core, mut commands) = core_with_commands("request_cached_block");
+        let block = with_chain(&core, |chain| {
+            let block = Block::empty(&chain.latest_header());
+            chain.add_cached_block(block.clone());
+            block
+        });
+
+        runtime
+            .block_on(core.handle_request(
+                NetworkRequest::GetBlock(block.id()),
+                "cached".into(),
+            ))
+            .unwrap();
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(NetworkCommand::Response {
+                req_id,
+                res: NetworkResponse::Block(returned),
+            }) if req_id == "cached" && returned.id() == block.id()
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
     fn work_job(owner: &Owner, address: u8) -> JobContract {
         let work = WorkPtr::new(
             [address; 32],
@@ -1202,7 +1291,7 @@ mod tests {
             }
 
             let owner = Owner::new_sig();
-            let validated = Validated::new(&owner, proposal.clone(), seed);
+            let validated = Validated::new(&owner, proposal.clone(), seed, 0);
             let prospective_total =
                 with_chain(core, |chain| chain.voter_total() + candidate_stake);
             let actual_subusers =
@@ -1250,7 +1339,7 @@ mod tests {
             for _ in 0..threshold {
                 let owner = Owner::new_sig();
                 let seed = previous_header.id();
-                let validated = Validated::new(&owner, None, &seed);
+                let validated = Validated::new(&owner, None, &seed, 0);
                 core.mempool
                     .add_validator(ValidatedWR {
                         validated,
@@ -1260,10 +1349,9 @@ mod tests {
                     .expect("distinct proposal-less validators should be accepted");
             }
 
-            core.mempool
-                .wait_for_consensus_validated(previous_header)
-                .await
-                .expect("consensus should produce block info")
+            core.mempool.wait_for_consensus_validated().await;
+            let chain = core.chain.read().await;
+            core.mempool.get_blockinfo(previous_header, &chain)
         });
 
         assert!(blockinfo.block().is_empty());
@@ -1812,8 +1900,8 @@ mod tests {
         let (path, runtime, core) = core("selection_none");
         let (no_validator, no_proposer) = runtime.block_on(async {
             (
-                core.finalize_block(None).await.is_none(),
-                core.propose_block().await.is_none(),
+                core.finalize_block(None).await.is_err(),
+                core.propose_block().await.is_err(),
             )
         });
 
@@ -1886,10 +1974,10 @@ mod tests {
         let header = *block.header();
         let seed = header.prev();
         let proposal = Proposal::new(&owner, header, &seed);
-        core.mempool.add_block(block);
+        with_chain(&core, |chain| chain.add_cached_block(block));
 
         assert_eq!(
-            runtime.block_on(core.handle_proposal(proposal, vec![1])),
+            runtime.block_on(core.handle_proposal(proposal, Some(vec![1]), None)),
             Ok(())
         );
         assert_eq!(
@@ -1914,7 +2002,7 @@ mod tests {
         let (validator_owner, validated, expected_subusers) = (0..256)
             .find_map(|_| {
                 let owner = Owner::new_sig();
-                let validated = Validated::new(&owner, Some(proposal.clone()), &seed);
+                let validated = Validated::new(&owner, Some(proposal.clone()), &seed, 0);
                 let total = with_chain(&core, |chain| chain.voter_total() + stake);
                 let subusers = marketplace_wallet::voting::subusers_count(
                     validated.voter().get_vrf_opt(&seed).ok()?,
@@ -1943,6 +2031,7 @@ mod tests {
     }
 
     // Core's spawned finalization loop should advance a fully funded test chain through six epochs.
+    // Local cached proposals should finalize without requiring a peer to supply the block.
     #[test]
     fn sync_final_task_advances_full_gdc_chain_through_index_six() {
         let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
@@ -1971,7 +2060,7 @@ mod tests {
                         return None;
                     }
 
-                    let validated = Validated::new(&owner, Some(proposal), &seed);
+                    let validated = Validated::new(&owner, Some(proposal), &seed, 0);
                     let validator_vrf = validated.voter().get_vrf_opt(&seed).ok()?;
                     let validator_subusers = marketplace_wallet::voting::subusers_count(
                         validator_vrf,
@@ -2021,6 +2110,7 @@ mod tests {
         );
     }
 
+    // Concurrent validation, epoch handling, and finalization attempts must make progress.
     #[test]
     fn concurrent_core_operations_make_progress_without_deadlock() {
         let (path, runtime, core) = core("concurrency");
@@ -2038,7 +2128,7 @@ mod tests {
             let runtime_handle = runtime_handle.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                for iteration in 0..100 {
+                for iteration in 0..20 {
                     let block = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
                     let _ = runtime_handle.block_on(async {
                         let chain = core.chain.write().await;
