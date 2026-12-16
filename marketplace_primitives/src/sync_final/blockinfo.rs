@@ -119,7 +119,7 @@ mod tests {
             let owner = Owner::new_sig();
             let seed = header.prev();
             let proposal = Proposal::new(&owner, *header, &seed);
-            let validated = Validated::new(&owner, Some(proposal), &seed);
+            let validated = Validated::new(&owner, Some(proposal), &seed, 0);
             validators
                 .add_member(ValidatedWR { validated, subusers: *weight })
                 .unwrap();
@@ -137,7 +137,7 @@ mod tests {
             let owner = Owner::new_sig();
             let seed = header.prev();
             let proposal = Proposal::new(&owner, header, &seed);
-            let validated = Validated::new(&owner, Some(proposal), &seed);
+            let validated = Validated::new(&owner, Some(proposal), &seed, 0);
             validators
                 .add_member(ValidatedWR { validated, subusers: *weight })
                 .unwrap();

@@ -64,9 +64,13 @@ impl Voter for Proposer {
         Lock::VOTER(functions::hash(self.pk()))
     }
 
+    fn role(&self) -> Role {
+        Role::Proposer
+    }
+
     fn get_vrf_opt(&self, seed: &[u8]) -> AgentResult<ID> {
         self.verify(seed)
-    }
+    }    
 }
 
 // Verify proposer used block id as seed, and that the proposer is valid

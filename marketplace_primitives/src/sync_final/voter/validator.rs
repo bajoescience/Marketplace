@@ -12,13 +12,12 @@ use crate::{
     Verify, par_exec::WRVote, sync_final::{Proposal, voter::Voter},
 };
 
-// This is a validator role
-const ROLE: Role = Role::Validator;
-
 /// Identity of a block validator, and their proof of participation
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct Validator {
     proof: VotingProof,
+
+    round: usize,
 
     // Validated blockheader
     proposal: Option<Proposal>,
@@ -26,19 +25,27 @@ pub struct Validator {
 
 impl Validator {
     /// Build a new validator using a block id
-    fn new(owner: &Owner, proposal: Option<Proposal>, seed: &[u8]) -> Self {
-        let votingproof = voting::vrf(owner, ROLE, seed);
+    fn new(
+        owner: &Owner, 
+        proposal: Option<Proposal>, 
+        seed: &[u8], 
+        validator_round: usize,
+    ) -> Self {
+        let role = Role::Validator(validator_round);
+
+        let votingproof = voting::vrf(owner, role, seed);
 
         Self {
             proof: votingproof,
             proposal,
+            round: validator_round
         }
     }
 
     /// Verify a proposer identity and return it's VRF output
     /// which can be used to calculate subusers.
-    pub fn verify(&self, seed: &[u8]) -> AgentResult<ID> {
-        voting::prove_vrf(&self.proof, seed, ROLE)
+    pub fn verify(&self, seed: &[u8], role: Role) -> AgentResult<ID> {
+        voting::prove_vrf(&self.proof, seed, role)
     }
 }
 
@@ -61,8 +68,12 @@ impl Voter for Validator {
         Lock::VOTER(functions::hash(self.pk()))
     }
 
+    fn role(&self) -> Role {
+        Role::Validator(self.round)
+    }
+
     fn get_vrf_opt(&self, seed: &[u8]) -> AgentResult<ID> {
-        self.verify(seed)
+        self.verify(seed, self.role())
     }
 }
 
@@ -79,8 +90,13 @@ pub struct Validated {
 
 impl Validated {
     /// Create a new Validated using the block id and validator
-    pub fn new(owner: &Owner, proposal: Option<Proposal>, seed: &[u8]) -> Self {
-        let validator = Validator::new(owner, proposal, seed);
+    pub fn new(
+        owner: &Owner, 
+        proposal: Option<Proposal>, 
+        seed: &[u8],
+        validator_round: usize,
+    ) -> Self {
+        let validator = Validator::new(owner, proposal, seed, validator_round);
 
         let key = owner.sign(&validator.id());
 
@@ -95,6 +111,10 @@ impl Validated {
 impl Validated {
     pub fn voter(&self) -> &Validator {
         &self.voter
+    }
+
+    pub fn round(&self) -> usize {
+        self.voter().round
     }
 }
 

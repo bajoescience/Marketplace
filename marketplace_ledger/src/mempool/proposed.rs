@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, collections::{HashMap, HashSet}};
 
-use marketplace_helpers::objects::{ID, IdHash};
+use marketplace_helpers::{functions, objects::{ID, IdHash}};
 use marketplace_primitives::sync_final::{Block, Proposal, Proposer};
 use marketplace_wallet::voting::EXPECTED_VOTERS;
 
@@ -32,16 +32,13 @@ impl ProposedBlock {
 // Getter methods
 impl ProposedBlock {
     pub fn is_full(&self) -> bool {
-        if self.proposer_count >= EXPECTED_VOTERS as u64 {
+        if self.proposer_count >= functions::bft_thresh(EXPECTED_VOTERS) as u64 {
             true
         } else {
             false
         }
     }
-}
 
-// Getter methods
-impl ProposedBlock {
     pub fn winner_proposal(&self) -> Option<&Proposal> {
         self.winner.as_ref()
     }
@@ -124,7 +121,7 @@ mod tests {
     use marketplace_primitives::sync_final::{Block, Proposal};
     use marketplace_wallet::Owner;
 
-    use super::ProposedBlock;
+use super::ProposedBlock;
 
     fn proposal() -> Proposal {
         let owner = Owner::new_sig();

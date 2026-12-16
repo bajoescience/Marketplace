@@ -1,10 +1,13 @@
 mod proposed;
+mod validated;
 
 pub use self::proposed::ProposedBlock;
+pub use self::validated::ValidatorCache;
 
+use marketplace_wallet::voting::EXPECTED_VOTERS;
 pub use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 
-use std::{cmp::Ordering};
+use std::{cmp::Ordering, println};
 use tokio::sync::{Notify, RwLock, RwLockReadGuard};
 
 use marketplace_primitives::{
@@ -12,9 +15,8 @@ use marketplace_primitives::{
 };
 
 use marketplace_helpers::{
-    functions, objects::{AgentResult, ID},
+    functions, objects::{AgentResult, ID, IdHash},
 };
-use marketplace_wallet::voting::EXPECTED_VOTERS;
 
 // MAX whiteroom members for validators
 const WHITEROOM_MAX: usize = functions::max_wr_size_from_expected(EXPECTED_VOTERS);
@@ -24,32 +26,19 @@ struct SyncLists {
     // Handle proposal
     proposed: ProposedBlock,
 
-    // Validators
-    validators: Whiteroom<ValidatedWR, WHITEROOM_MAX>,
+    validators: ValidatorCache
 }
 
 impl SyncLists {
     fn new() -> Self {
         Self {
             proposed: ProposedBlock::new(),
-            validators: Whiteroom::new(),
+            validators: ValidatorCache::new(),
         }
     }
 
-    fn clear_validators(&mut self) {
-        let new_validators = Whiteroom::new();
-
-        // if let Some(proposal) = self.proposed.proposal() {
-        //     // For each member, if the member has the same block as the proposal
-        //     // add that member
-        //     for member in self.validators.owned_members() {
-        //         if member.validated.voter().header().id() == proposal.block().id() {
-        //             new_validators.add_member(member).unwrap();
-        //         }
-        //     }
-        // }
-
-        self.validators = new_validators;
+    fn update_validator_round(&mut self) {
+        self.validators.update_round();
     }
 }
 
@@ -122,8 +111,8 @@ impl Mempool {
     }
 
     /// Clear only validator sync list
-    pub fn clear_validators(&self) {
-        self.sync_lists().clear_validators();
+    pub fn reset_validators(&self) {
+        self.sync_lists().update_validator_round();
     }
 }
 
@@ -218,8 +207,12 @@ impl Mempool {
     }
 
     /// Get block info to put in blockchain
-    pub fn get_validators(&self) -> Whiteroom<ValidatedWR, 33> {
-        self.sync_lists().validators.clone()
+    pub fn get_validators(&self) -> Whiteroom<ValidatedWR, WHITEROOM_MAX> {
+        self.sync_lists().validators.validators().clone()
+    }
+
+    pub fn validator_round(&self) -> usize {
+        self.sync_lists().validators.round()
     }
 }
 
@@ -227,6 +220,12 @@ impl Mempool {
 impl Mempool {
     /// Add a proposal to the MempoolState and update total subusers count
     pub async fn add_proposal(&self, proposal: &Proposal, subusers: u64) {
+        println!(
+            "Adding Proposal {} with subusers {} to Mempool",
+            functions::from_bytes(&proposal.id()),
+            subusers
+        );
+
         let is_full = {
             let proposed = &mut self.sync_lists().proposed;
 
@@ -237,6 +236,8 @@ impl Mempool {
 
         // Check if proposal is full
         if is_full {
+            println!("Proposal Consensus Reached\n");
+
             self.notify().await.proposer_notify.notify_one();
         }
     }
@@ -260,16 +261,24 @@ impl Mempool {
 
     /// Add validator to mempool
     pub async fn add_validator(&self, validator: ValidatedWR) -> AgentResult<()> {
+        println!(
+            "Adding Validator {} with subusers {} to Mempool",
+            functions::from_bytes(&validator.validated.id()),
+            validator.subusers
+        );
+
         let (is_consensus, can_consensus) = {
             let validators = &mut self.sync_lists().validators;
 
-            validators.add_member(validator)?;
+            validators.add_validator(validator)?;
 
             (validators.is_consensus(), validators.can_consensus())
         };
 
         // Check if validators has reached consensus
         if is_consensus {
+            println!("Validator Consensus Reached\n");
+
             self.notify().await.validator_notify.notify_one();
         }
 
@@ -278,6 +287,11 @@ impl Mempool {
             self.notify().await.validator_not_notify.notify_one();
         }
         Ok(())
+    }
+
+    /// Update validator round by adding 1 to it
+    pub fn update_validator_round(&self) {
+        self.sync_lists().validators.update_round();
     }
 }
 
@@ -322,7 +336,7 @@ use marketplace_primitives::{
     fn validated_for(proposal: &Proposal) -> ValidatedWR {
         let owner = Owner::new_sig();
         let seed = proposal.header().prev();
-        let validated = Validated::new(&owner, Some(proposal.clone()), &seed);
+        let validated = Validated::new(&owner, Some(proposal.clone()), &seed, 0);
         ValidatedWR {
             validated,
             subusers: 1
@@ -485,7 +499,7 @@ use marketplace_primitives::{
             .await
             .expect("mismatched validator should be accepted");
 
-        mempool.clear_validators();
+        mempool.reset_validators();
 
         let validators = mempool.get_validators();
         assert_eq!(validators.len(), 0);
@@ -598,6 +612,7 @@ use marketplace_primitives::{
                             &validator_owner,
                             Some(new_proposal.clone()),
                             &seed,
+                            0
                         );
                         
                         mempool

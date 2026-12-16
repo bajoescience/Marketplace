@@ -969,7 +969,7 @@ mod tests {
         if let Some(subusers) = declared_subusers {
             let owner = Owner::new_sig();
             fund_voter(chain, &owner);
-            let validated = Validated::new(&owner, proposal.clone(), &seed);
+            let validated = Validated::new(&owner, proposal.clone(), &seed, 0);
             validators
                 .add_member(ValidatedWR {
                     validated,
@@ -991,7 +991,7 @@ mod tests {
             }
 
             let owner = Owner::new_sig();
-            let validated = Validated::new(&owner, proposal.clone(), &seed);
+            let validated = Validated::new(&owner, proposal.clone(), &seed, 0);
             let prospective_total = chain.voter_total() + candidate_stake;
             let actual_subusers = marketplace_wallet::voting::subusers_count(
                 validated.voter().get_vrf_opt(&seed).unwrap(),
@@ -1055,7 +1055,7 @@ mod tests {
             )?;
             let block = Block::empty(&candidate.latest_header());
             let seed = candidate.latest_header().id();
-            let validated = Validated::new(&owner, None, &seed);
+            let validated = Validated::new(&owner, None, &seed, 0);
             let subusers = candidate.get_subusers(validated.voter())?;
 
             if subusers >= threshold {
@@ -1070,7 +1070,7 @@ mod tests {
         let (selected_path, chain, owner, block, subusers) =
             selected.expect("could not find a test-genesis owner with quorum subusers");
         let seed = chain.latest_header().id();
-        let validated = Validated::new(&owner, None, &seed);
+        let validated = Validated::new(&owner, None, &seed, 0);
         let mut validators = Whiteroom::<ValidatedWR, 33>::new();
         validators
             .add_member(ValidatedWR { validated, subusers })
@@ -1099,7 +1099,7 @@ mod tests {
             let block = Block::empty(&candidate.latest_header());
             let seed = candidate.latest_header().id();
             let proposal = Proposal::new(&owner, *block.header(), &seed);
-            let validated = Validated::new(&owner, Some(proposal.clone()), &seed);
+            let validated = Validated::new(&owner, Some(proposal.clone()), &seed, 0);
             let subusers = candidate.get_subusers(validated.voter())?;
 
             if subusers >= threshold
@@ -1171,7 +1171,7 @@ mod tests {
         let block = Block::empty(&chain.latest_header());
         let owner = Owner::new_sig();
         let seed = chain.latest_header().id();
-        let validated = Validated::new(&owner, None, &seed);
+        let validated = Validated::new(&owner, None, &seed, 0);
         let mut validators = Whiteroom::<ValidatedWR, 33>::new();
         validators
             .add_member(ValidatedWR {
@@ -1197,7 +1197,7 @@ mod tests {
         fund_voter(&chain, &validator_owner);
         let proposal_owner = Owner::new_sig();
         let proposal = Proposal::new(&proposal_owner, *Block::empty(&chain.latest_header()).header(), &seed);
-        let validated = Validated::new(&validator_owner, Some(proposal), &seed);
+        let validated = Validated::new(&validator_owner, Some(proposal), &seed, 0);
 
         assert!(
             chain.get_subusers(validated.voter())? > 0,
@@ -1245,7 +1245,7 @@ mod tests {
             let owner = Owner::new_sig();
             fund_voter_with(&chain, &owner, stake);
             let seed = chain.latest_header().id();
-            let validated = Validated::new(&owner, None, &seed);
+            let validated = Validated::new(&owner, None, &seed, 0);
             let actual_subusers = chain.get_subusers(validated.voter()).unwrap();
 
             if actual_subusers > 0 && actual_subusers < declared_subusers {
@@ -1479,7 +1479,7 @@ mod tests {
             );
             let seed = parent.id();
             let proposal = Proposal::new(&owner, *block.header(), &seed);
-            let validated = Validated::new(&owner, Some(proposal.clone()), &seed);
+            let validated = Validated::new(&owner, Some(proposal.clone()), &seed, 0);
             let subusers = candidate.get_subusers(validated.voter())?;
 
             if subusers >= threshold
@@ -1588,7 +1588,7 @@ mod tests {
                 let block = Block::empty(&previous);
                 let seed = previous.id();
                 let proposal = Proposal::new(&owner, *block.header(), &seed);
-                let validated = Validated::new(&owner, Some(proposal.clone()), &seed);
+                let validated = Validated::new(&owner, Some(proposal.clone()), &seed, 0);
                 let validator_subusers = marketplace_wallet::voting::subusers_count(
                     validated.voter().get_vrf_opt(&seed)?,
                     candidate.voter_balance(validated.voter().owner())?,
@@ -1627,7 +1627,7 @@ mod tests {
             let seed = previous_header.id();
             previous_header = block_header;
             let proposal = Proposal::new(&owner, block_header, &seed);
-            let validated = Validated::new(&owner, Some(proposal), &seed);
+            let validated = Validated::new(&owner, Some(proposal), &seed, 0);
             let subusers = chain.get_subusers(validated.voter())?;
             let mut validators = Whiteroom::<ValidatedWR, 33>::new();
             validators
