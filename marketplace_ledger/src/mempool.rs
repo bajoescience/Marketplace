@@ -1,6 +1,8 @@
 mod proposed;
 mod validated;
 
+use crate::{Balances, Blockchain};
+
 pub use self::proposed::ProposedBlock;
 pub use self::validated::ValidatorCache;
 
@@ -126,10 +128,8 @@ impl Mempool {
     }
 
     /// If validated list has reached consensus, get blockinfo
-    pub async fn wait_for_consensus_validated(&self, prev_header: BlockHeader) -> Option<BlockInfo> {
-        self.notify().await.validator_notify.notified().await;
-
-        self.get_blockinfo(prev_header).await
+    pub async fn wait_for_consensus_validated(&self) {
+        self.notify().await.validator_notify.notified().await
     }
 
     /// If validated, do something real.
@@ -140,7 +140,11 @@ impl Mempool {
     /// Get block info from a list of validators.
     /// If the mempool does not contain the chosen block
     /// fetch it from the network by request.
-    pub async fn get_blockinfo(&self, prev_header: BlockHeader) -> Option<BlockInfo> {
+    pub fn get_blockinfo<B: Balances>(
+        &self, 
+        prev_header: BlockHeader, 
+        chain: &Blockchain<B>
+    ) -> BlockInfo {
         // Validators
         let validators = self.get_validators();
 
@@ -152,16 +156,13 @@ impl Mempool {
         let block = if block_id == [0u8; 32] {
             Block::empty(&prev_header)
         } else {
-            self.get_block_by_id(block_id).unwrap()
+            chain.get_cached_block(block_id).unwrap()
         };
 
-        Some(
-            BlockInfo::new(
-                block, 
-                validators
-            )
+        BlockInfo::new(
+            block, 
+            validators
         )
-        
     }
 }
 
@@ -172,28 +173,9 @@ impl Mempool {
         self.sync_lists().proposed.is_full()
     }
 
-    /// Get winning proposal to validate to network
-    pub fn get_winner_block(&self) -> Option<Block> {
-        self.sync_lists().proposed.winner_block().cloned()
-    }
-
     // Get winner proposal
     pub fn get_winner_proposal(&self) -> Option<Proposal> {
         self.sync_lists().proposed.winner_proposal().cloned()
-    }
-
-    /// check if a block exists
-    pub fn is_block(&self, block_id: ID) -> bool {
-        let proposed = &self.sync_lists().proposed;
-
-        proposed.get_block(block_id).is_some()
-    }
-
-    /// Get a block if it exists in mempool
-    pub fn get_block_by_id(&self, id: ID) -> Option<Block> {
-        let proposed = &self.sync_lists().proposed;
-
-        proposed.get_block(id).cloned()
     }
 
     /// Compare proposers to find which one is to be proposed
@@ -220,12 +202,6 @@ impl Mempool {
 impl Mempool {
     /// Add a proposal to the MempoolState and update total subusers count
     pub async fn add_proposal(&self, proposal: &Proposal, subusers: u64) {
-        println!(
-            "Adding Proposal {} with subusers {} to Mempool",
-            functions::from_bytes(&proposal.id()),
-            subusers
-        );
-
         let is_full = {
             let proposed = &mut self.sync_lists().proposed;
 
@@ -249,11 +225,6 @@ impl Mempool {
         self.sync_lists().proposed.update_winner(proposal);
     }
 
-    // Add block to mempool
-    pub fn add_block(&self, block: Block) {
-        self.sync_lists().proposed.add_block(block);
-    }
-
     // Update proposal count
     pub fn update_subusers(&self, subusers: u64) {
         self.sync_lists().proposed.update_subusers(subusers);
@@ -261,12 +232,6 @@ impl Mempool {
 
     /// Add validator to mempool
     pub async fn add_validator(&self, validator: ValidatedWR) -> AgentResult<()> {
-        println!(
-            "Adding Validator {} with subusers {} to Mempool",
-            functions::from_bytes(&validator.validated.id()),
-            validator.subusers
-        );
-
         let (is_consensus, can_consensus) = {
             let validators = &mut self.sync_lists().validators;
 
@@ -299,6 +264,8 @@ impl Mempool {
 mod tests {
     use std::{
         future::Future,
+        fs,
+        path::PathBuf,
         pin::Pin,
         sync::{Arc, Barrier, mpsc},
         task::{Context, Poll, Wake, Waker},
@@ -308,13 +275,25 @@ mod tests {
 
     use marketplace_helpers::objects::IdHash;
 use marketplace_primitives::{
+    Verify,
         sync_final::{Block, BlockBody, BlockHeader, Proposal, Validated, voter::validator::ValidatedWR},
     };
     use marketplace_wallet::Owner;
     use marketplace_wallet::voting::EXPECTED_VOTERS;
     use tokio::time::timeout;
 
+    use crate::{Blockchain, DefaultBalances};
+
     use super::Mempool;
+
+    fn test_db(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "marketplace_ledger_mempool_{name}_{}.db",
+            std::process::id(),
+        ));
+        let _ = fs::remove_file(&path);
+        path
+    }
 
     fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
         struct NoopWake;
@@ -341,6 +320,72 @@ use marketplace_primitives::{
             validated,
             subusers: 1
         }
+    }
+
+    // Consensus on no proposal should produce an empty block extending the supplied header.
+    #[tokio::test]
+    async fn get_blockinfo_builds_empty_block_for_consensus_without_proposal() {
+        let mempool = Mempool::new();
+        let path = test_db("empty_consensus");
+        let chain = Blockchain::<DefaultBalances>::init(&path).unwrap();
+        let previous_header = chain.latest_header();
+        let owner = Owner::new_sig();
+        let threshold = marketplace_helpers::functions::bft_thresh(EXPECTED_VOTERS) as u64;
+        let validated = Validated::new(&owner, None, &previous_header.id(), 0);
+
+        mempool
+            .add_validator(ValidatedWR {
+                validated,
+                subusers: threshold,
+            })
+            .await
+            .expect("validator should be accepted");
+
+        let blockinfo = mempool.get_blockinfo(previous_header, &chain);
+        assert!(blockinfo.block().is_empty());
+        assert_eq!(blockinfo.header().prev(), previous_header.id());
+        assert!(blockinfo.validators().is_consensus());
+        assert!(blockinfo.verify().is_ok());
+
+        drop(chain);
+        fs::remove_file(path).unwrap();
+    }
+
+    // Consensus on a proposed block should retrieve that block from the blockchain cache.
+    #[tokio::test]
+    async fn get_blockinfo_uses_cached_consensus_block() {
+        let mempool = Mempool::new();
+        let path = test_db("cached_consensus");
+        let chain = Blockchain::<DefaultBalances>::init(&path).unwrap();
+        let previous_header = chain.latest_header();
+        let block = Block::empty(&previous_header);
+        let owner = Owner::new_sig();
+        let proposal = Proposal::new(&owner, *block.header(), &previous_header.id());
+        let validated = Validated::new(
+            &owner,
+            Some(proposal),
+            &previous_header.id(),
+            0,
+        );
+        let threshold = marketplace_helpers::functions::bft_thresh(EXPECTED_VOTERS) as u64;
+
+        chain.add_cached_block(block.clone());
+        mempool
+            .add_validator(ValidatedWR {
+                validated,
+                subusers: threshold,
+            })
+            .await
+            .expect("validator should be accepted");
+
+        let blockinfo = mempool.get_blockinfo(previous_header, &chain);
+        assert_eq!(blockinfo.block().id(), block.id());
+        assert_eq!(blockinfo.header().prev(), previous_header.id());
+        assert!(blockinfo.validators().is_consensus());
+        assert!(blockinfo.verify().is_ok());
+
+        drop(chain);
+        fs::remove_file(path).unwrap();
     }
 
     // A new mempool should contain no proposal to finalize.

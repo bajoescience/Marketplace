@@ -1,15 +1,12 @@
 use std::{cmp::Ordering, collections::{HashMap, HashSet}};
 
 use marketplace_helpers::{functions, objects::{ID, IdHash}};
-use marketplace_primitives::sync_final::{Block, Proposal, Proposer};
+use marketplace_primitives::sync_final::{Block, BlockHeader, Proposal, Proposer};
 use marketplace_wallet::voting::EXPECTED_VOTERS;
 
 pub struct ProposedBlock {
     // Winning Proposed block
     winner: Option<Proposal>,
-
-    // Store blocks
-    blocks: HashMap<ID, Block>,
 
     // Store proposal id to prevent doubles
     proposals: HashSet<ID>,
@@ -22,7 +19,6 @@ impl ProposedBlock {
     pub fn new() -> Self {
         Self {
             winner: None,
-            blocks: HashMap::new(),
             proposals: HashSet::new(),
             proposer_count: 0,
         }
@@ -42,18 +38,6 @@ impl ProposedBlock {
     pub fn winner_proposal(&self) -> Option<&Proposal> {
         self.winner.as_ref()
     }
-
-    // Return winning block
-    pub fn winner_block(&self) -> Option<&Block> {
-        let header = self.winner_proposal()?.header();
-
-        self.blocks.get(&header.id())
-    }
-
-    // Get a block
-    pub fn get_block(&self, header_id: ID) -> Option<&Block> {
-        self.blocks.get(&header_id)
-    }
 }
 
 // Setters methods
@@ -67,10 +51,6 @@ impl ProposedBlock {
 
         self.proposals.insert(proposal.id());
         self.proposer_count += subusers;
-    }
-
-    pub fn add_block(&mut self, block: Block) {
-        self.blocks.insert(block.id(), block);
     }
 
     // Update proposal count
@@ -134,15 +114,12 @@ use super::ProposedBlock;
     fn add_stores_winner_and_block() {
         let mut proposed = ProposedBlock::new();
         let proposal = proposal();
-        let block = Block::genesis();
 
         proposed.add_proposal(&proposal, 3);
-        proposed.add_block(block.clone());
         proposed.update_winner(proposal.clone());
 
         assert_eq!(proposed.proposer_count, 3);
         assert_eq!(proposed.winner_proposal().unwrap().id(), proposal.id());
-        assert_eq!(proposed.winner_block().unwrap().id(), block.id());
     }
 
     // Additional proposer support should increase the tally without replacing the proposal.

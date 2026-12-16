@@ -222,23 +222,21 @@ mod tests {
     #[test]
     fn is_consensus_whiteroom() -> AgentResult<()> {
         let mut wr = Whiteroom::<_, MAX>::new();
+        let expected = functions::expected_wr_from_max(MAX);
+        let threshold = functions::bft_thresh(expected);
 
-        // Create 2 members
-        // This is less than whiteroom's BFT threshold
-        // can't reach consensus
-        for i in 0u8..2 {
-            let member = TestMember(i, [0; 32]);
+        // A vote below the current BFT threshold must not be treated as consensus.
+        for i in 0..threshold - 1 {
+            let member = TestMember(u8::try_from(i).unwrap(), [0; 32]);
             wr.add_member(member)?;
         }
-
         assert!(!wr.is_consensus());
 
-        // Add more members
-        for i in 2u8..3 {
-            let member = TestMember(i, [0; 32]);
+        // Reaching the threshold should make the shared vote consensual.
+        for i in threshold - 1..threshold {
+            let member = TestMember(u8::try_from(i).unwrap(), [0; 32]);
             wr.add_member(member)?;
         }
-
         assert!(wr.is_consensus());
 
         Ok(())
@@ -248,22 +246,22 @@ mod tests {
     #[test]
     fn is_non_consensus_whiteroom() -> AgentResult<()> {
         let mut wr = Whiteroom::<_, MAX>::new();
+        let expected = functions::expected_wr_from_max(MAX);
+        let effective_threshold = expected - functions::bft_thresh(expected);
+        let votes_per_split = effective_threshold + 1;
 
-        // Testing 3(1) + 1 members
-        // We create 2 agreeing members
-        for i in 0u8..2 {
-            let member = TestMember(i, [0; 32]);
+        // Two disagreeing votes above the effective threshold make consensus impossible.
+        for i in 0..votes_per_split {
+            let member = TestMember(u8::try_from(i).unwrap(), [0; 32]);
             wr.add_member(member)?;
         }
 
-        // Disagreeing members 2
-        for i in 2u8..4 {
-            let member = TestMember(i, [5; 32]);
+        for i in votes_per_split..votes_per_split * 2 {
+            let member = TestMember(u8::try_from(i).unwrap(), [5; 32]);
             wr.add_member(member)?;
         }
 
-        // Should not reach consensus
-        assert_eq!(*wr.winning_vote().unwrap().1, 2);
+        assert_eq!(*wr.winning_vote().unwrap().1, votes_per_split);
         assert!(!wr.is_consensus());
         assert!(!wr.can_consensus());
         Ok(())

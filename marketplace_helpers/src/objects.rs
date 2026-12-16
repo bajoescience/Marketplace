@@ -20,7 +20,7 @@ pub type Epoch = u64;
 pub const EPOCH_DURATION: Epoch = 1000;
 
 /// Proposal and Validator waiting duration in milliseconds
-pub const VOTER_DURATION: Epoch = 60 * 1000;
+pub const VOTER_DURATION: Epoch = 30 * 1000;
 
 /// Expected whiteroom Size
 pub const CONTRACT_WHITEROOM_SIZE: usize = (3 * 8) + 1;

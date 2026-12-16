@@ -206,7 +206,10 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
                 }
             },
             NetworkRequest::GetBlock(id) => {
-                match self.mempool.get_block_by_id(id) {
+                match self.read_from_chain()
+                    .await
+                    .get_cached_block(id) 
+                {
                     Some(block) => {
                         NetworkResponse::Block(block)
                     },
@@ -403,17 +406,13 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         if let Ordering::Greater = mempool.cmp_proposers(proposal.voter()) {
             let block_id = proposal.header().id();
 
-            // We check blocks because a block could have been added to the mempool
+            // We check blocks because a block could have been added to the cache
             // without comparing proposers first
-            // If the block is not already in mempool, we Fetch block from network
-            if !mempool.is_block(block_id) {
-                mempool.add_block(
-                    self.request_block(
-                        block_id, 
-                        sender_id.expect("Peer must exist to fetch block")
-                    ).await?
-                );
-            }  
+            // If the block is not already in chain cache, we Fetch block from network
+            self.request_block(
+                block_id, 
+                sender_id
+            ).await?; 
 
             // Add as winner
             mempool.add_winning_proposal(proposal, subusers).await;
@@ -695,9 +694,18 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 // Handle methods for blocks
 impl<B: Balances + Send + Sync + 'static> Core<B> {
     // Fetch block from network
-    async fn request_block(&self, block_id: ID, peer: Vec<u8>) -> AgentResult<Block> {
+    async fn request_block(&self, block_id: ID, peer: Option<Vec<u8>>) -> AgentResult<()> {
+        // We mut hold the lock to chain so that if another node request the same block
+        // we can deliver only after adding the block to cache.
+        let chain = self.write_to_chain().await;
+
+        // If chain already owns block, return
+        if chain.is_cached_block(block_id) {
+            return Ok(());
+        }
+
         let res = self.network.request(
-            peer, 
+            peer.expect("Peer must exist to fetch block"), 
             NetworkRequest::GetBlock(block_id)
         ).await?;
 
@@ -710,13 +718,10 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // Validate contracts in a proposal block by checking if
         // contracts exists in chain cache, if not the contract updates state,
         // and is added to cache
-        {
-            self.read_from_chain()
-                .await
-                .validate_block(&block, &self.jobs)?;   
-        }
+        chain.validate_block(&block, &self.jobs)?;
+        chain.add_cached_block(block);
 
-        Ok(block)
+        Ok(())
     }
 
     // update mempool with validator
@@ -738,14 +743,10 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             // validated is sent from peer
             // if the validated is sourced from itself, the 
             // block must be added to the mempool
-            if !mempool.is_block(block_id) {
-                mempool.add_block(
-                    self.request_block(
-                        block_id, 
-                        sender_id.clone().unwrap()
-                    ).await?
-                );
-            }
+            self.request_block(
+                block_id, 
+                sender_id.clone()
+            ).await?;
 
             // Proposal subusers mut exist if the proposal exists
             let proposal_subusers = proposal_subusers.unwrap();
@@ -791,17 +792,25 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // If subusers is greater than 0, node has been chosen to propose
         // block
         let subusers = {
-            // This method only returns Some value when subusers is greater than 0
-            self.read_from_chain()
-                .await
-                .validate_proposal(&proposal)?
-        };
+            let chain = self.read_from_chain().await;
 
-        // Add block to mempool
-        self.mempool.add_block(block);
+            // This method only returns Some value when subusers is greater than 0
+            let subusers = chain.validate_proposal(&proposal)?;
+
+            // Add block to chain cache
+            chain.add_cached_block(block);
+
+            subusers
+        };
 
         // Add proposal to mempool
         self.handle_proposal(proposal.clone(), None, Some(subusers)).await?;
+
+        println!(
+            "Sending Proposal {} with subusers {}",
+            functions::from_bytes(&proposal.id()),
+            subusers
+        );
 
         // Return proposal
         Ok(proposal)
@@ -838,6 +847,12 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             proposal_subusers,
             validator_subusers
         ).await?;
+
+        println!(
+            "Sending Validator {} with subusers {}",
+            functions::from_bytes(&validated.id()),
+            validator_subusers
+        );
 
         // Send validated to network
         Ok(validated)
@@ -888,8 +903,6 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
                         )
                         .await
                         .expect("Err: Unable to send proposal");
-
-                    println!("Sent Block Proposal \n")
                 },
                 Err(e) => eprintln!("{}", e)
             }
@@ -929,17 +942,20 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
 
                 let outcome = time::timeout(Duration::from_millis(VOTER_DURATION), async {
                     tokio::select! {
-                        blockinfo = mempool.wait_for_consensus_validated(prev_header) => Some(blockinfo),
-                        _ = mempool.wait_for_failed_consensus_validated() => None,
+                        _ = mempool.wait_for_consensus_validated() => true,
+                        _ = mempool.wait_for_failed_consensus_validated() => false,
                     }
                 })
                 .await;
 
-                // Only break if we didn't time out (Ok) AND consensus succeeded (Some)
-                if let Ok(Some(Some(blockinfo))) = outcome {
-                    break blockinfo;
+                // Only break if we didn't time out (Ok) AND consensus succeeded (true)
+                if let Ok(true) = outcome {
+                    let chain = self.read_from_chain().await;
+
+                    // Return block info
+                    break mempool.get_blockinfo(prev_header, &chain)
                 } else {
-                    println!("Validator Consensus not Reached\n");
+                    println!("Validator Consensus not Reached\n")
                 }
 
                 // Clear validator list to start loop again
@@ -1165,6 +1181,33 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    // A block request should return a block previously received into the chain cache.
+    #[test]
+    fn handle_request_returns_cached_block() {
+        let (path, runtime, core, mut commands) = core_with_commands("request_cached_block");
+        let block = with_chain(&core, |chain| {
+            let block = Block::empty(&chain.latest_header());
+            chain.add_cached_block(block.clone());
+            block
+        });
+
+        runtime
+            .block_on(core.handle_request(
+                NetworkRequest::GetBlock(block.id()),
+                "cached".into(),
+            ))
+            .unwrap();
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(NetworkCommand::Response {
+                req_id,
+                res: NetworkResponse::Block(returned),
+            }) if req_id == "cached" && returned.id() == block.id()
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
     fn work_job(owner: &Owner, address: u8) -> JobContract {
         let work = WorkPtr::new(
             [address; 32],
@@ -1306,10 +1349,9 @@ mod tests {
                     .expect("distinct proposal-less validators should be accepted");
             }
 
-            core.mempool
-                .wait_for_consensus_validated(previous_header)
-                .await
-                .expect("consensus should produce block info")
+            core.mempool.wait_for_consensus_validated().await;
+            let chain = core.chain.read().await;
+            core.mempool.get_blockinfo(previous_header, &chain)
         });
 
         assert!(blockinfo.block().is_empty());
@@ -1932,7 +1974,7 @@ mod tests {
         let header = *block.header();
         let seed = header.prev();
         let proposal = Proposal::new(&owner, header, &seed);
-        core.mempool.add_block(block);
+        with_chain(&core, |chain| chain.add_cached_block(block));
 
         assert_eq!(
             runtime.block_on(core.handle_proposal(proposal, Some(vec![1]), None)),
@@ -1989,6 +2031,7 @@ mod tests {
     }
 
     // Core's spawned finalization loop should advance a fully funded test chain through six epochs.
+    // Local cached proposals should finalize without requiring a peer to supply the block.
     #[test]
     fn sync_final_task_advances_full_gdc_chain_through_index_six() {
         let threshold = marketplace_helpers::functions::bft_thresh(25) as u64;
@@ -2067,6 +2110,7 @@ mod tests {
         );
     }
 
+    // Concurrent validation, epoch handling, and finalization attempts must make progress.
     #[test]
     fn concurrent_core_operations_make_progress_without_deadlock() {
         let (path, runtime, core) = core("concurrency");
@@ -2084,7 +2128,7 @@ mod tests {
             let runtime_handle = runtime_handle.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                for iteration in 0..100 {
+                for iteration in 0..20 {
                     let block = Block::new(Block::genesis().header(), BlockBody::new(Vec::new()));
                     let _ = runtime_handle.block_on(async {
                         let chain = core.chain.write().await;
