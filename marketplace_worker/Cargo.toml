@@ -7,3 +7,8 @@ repository = "https://github.com/bajoescience/Marketplace.git"
 license = "MIT"
 
 [dependencies]
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+marketplace_helpers = {path = "../marketplace_helpers", version = "0.1.0"}
+marketplace_wallet = {path = "../marketplace_wallet", version = "0.1.0"}
+marketplace_primitives = {path = "../marketplace_primitives", version = "0.1.0"}

@@ -3169,6 +3169,13 @@ dependencies = [
 [[package]]
 name = "marketplace_worker"
 version = "0.1.0"
+dependencies = [
+ "futures",
+ "marketplace_helpers",
+ "marketplace_primitives",
+ "marketplace_wallet",
+ "tokio",
+]
 
 [[package]]
 name = "match-lookup"
