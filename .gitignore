@@ -1,3 +1,6 @@
 /target
 cargo.lock
 **/*.rs.bk
+/keys
+/marketplace_node/keys
+/marketplace_node/ledger
