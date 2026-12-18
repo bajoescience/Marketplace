@@ -1,17 +1,62 @@
-use std::{collections::HashMap, eprintln, format};
+use std::{collections::HashMap, eprintln, format, fs::{self, OpenOptions}, io::{Read, Write}, path::Path, println};
 use futures::StreamExt;
 
-use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, gossipsub::{self, Event, ValidationMode}, identify, identity::Keypair, kad, noise, ping, request_response::{self, ResponseChannel}, swarm::SwarmEvent, yamux};
+use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, autonat, gossipsub::{self, Event, ValidationMode}, identify, identity::Keypair, kad, multiaddr::Protocol, noise, ping, request_response::{self, ResponseChannel}, swarm::SwarmEvent, yamux};
 use marketplace_helpers::objects::{ID, IdHash, StdResult};
 use tokio::sync::oneshot;
 
 use crate::{NetworkMessage, behaviour::{MarketplaceBehaviour, MarketplaceBehaviourEvent}, channel::NetworkChannels, codec::BorshCodec, message::{NetworkCommand, NetworkRequest, NetworkResponse, ProtocolMessage}};
 
+// Define bootsraped nodes
+const BOOTSTRAP_NODES: [&str; 1] = [
+    "/ip4/127.0.0.1/tcp/9999/p2p/12D3KooWSWJuCjjicuopEsfbcg5cGC7FWQ9BPkUToNHU9oFnr7Pg"
+];
 
-fn build_swarm(host: &str, keypair: Option<Keypair>) -> StdResult<Swarm<MarketplaceBehaviour>> {
-    let keys = keypair.unwrap_or_else(Keypair::generate_ed25519);
+fn load_or_create_identity(path: impl AsRef<Path>) -> StdResult<Keypair> {
+    let path = path.as_ref();
 
-    let mut swarm = SwarmBuilder::with_existing_identity(keys)
+    let keypair = if path.exists() {
+        // Extract keypair from file
+        let mut bytes = Vec::new();
+        let mut file = OpenOptions::new().read(true).open(path)?;
+        file.read_to_end(&mut bytes)?;
+
+        let kp = Keypair::from_protobuf_encoding(&bytes)?;
+
+        // Wipe raw key bytes from memory
+        bytes.clear();
+
+        kp
+
+    } else {
+        let kp = Keypair::generate_ed25519();
+
+        // Serialize to raw bytes
+        let mut bytes = kp.to_protobuf_encoding()?;
+
+        // Ensure parent directory exists
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+
+        let mut file = options.open(path)?;
+        file.write_all(&bytes)?; 
+
+        // Wipe keypair from memory
+        bytes.clear();
+        kp
+    };
+
+    Ok(keypair)
+}
+
+fn build_swarm(host: &str, keypair_file_path: impl AsRef<Path>) -> StdResult<Swarm<MarketplaceBehaviour>> {
+    let mut swarm = SwarmBuilder::with_existing_identity(
+        load_or_create_identity(keypair_file_path)?
+    )
         .with_tokio()
         .with_tcp(
             Default::default(), 
@@ -37,10 +82,18 @@ fn build_swarm(host: &str, keypair: Option<Keypair>) -> StdResult<Swarm<Marketpl
                 )
             );
 
-            let kad = kad::Behaviour::new(
-                peer_id, 
-                kad::store::MemoryStore::new(peer_id)
+            let kad_config = kad::Config::new(
+                StreamProtocol::new("/marketplace/kad/1.0.0")
             );
+
+            let mut kad = kad::Behaviour::with_config(
+                peer_id, 
+                kad::store::MemoryStore::new(peer_id),
+                kad_config
+            );
+
+            // Each node participates in the DHT
+            kad.set_mode(Some(kad::Mode::Server));
 
             let ping = ping::Behaviour::default();
 
@@ -53,13 +106,20 @@ fn build_swarm(host: &str, keypair: Option<Keypair>) -> StdResult<Swarm<Marketpl
                 request_response::Config::default()
             );
 
+            // Construct autonat
+            let autonat = autonat::Behaviour::new(
+                peer_id, 
+                autonat::Config::default()
+            );
+
             Ok(
                 MarketplaceBehaviour {
                     gossipsub,
                     identify,
                     kad,
                     ping,
-                    req_res
+                    req_res,
+                    autonat
                 }
             )
         })?
@@ -74,6 +134,7 @@ fn build_swarm(host: &str, keypair: Option<Keypair>) -> StdResult<Swarm<Marketpl
     Ok(swarm)
 }
 
+// Check if current node is a bootstrap opt
 pub struct MarketplaceNetwork {
     swarm: libp2p::Swarm<MarketplaceBehaviour>,
 
@@ -86,8 +147,8 @@ pub struct MarketplaceNetwork {
 }
 
 impl MarketplaceNetwork {
-    pub fn new(host: &str, keypair: Option<Keypair>) -> StdResult<Self> {
-        let mut swarm = build_swarm(host, keypair)?;
+    pub fn new(host: &str, keypair_file_path: impl AsRef<Path>) -> StdResult<Self> {
+        let mut swarm = build_swarm(host, keypair_file_path)?;
 
         // Susbcribe to global topic to listen to messages
         swarm
@@ -95,17 +156,70 @@ impl MarketplaceNetwork {
             .gossipsub
             .subscribe(&global_topic())?;
 
-        Ok(Self {
+        let mut network = Self {
             swarm,
             pending_responses: HashMap::new(),
             pending_requests: HashMap::new(),
-        })
-    }
+        };
 
+        // Add Bootstrap peer
+        for addr in BOOTSTRAP_NODES {
+            network.add_bootstrap_peer(addr)?;
+        }
+
+        Ok(network)
+    }
+}
+
+// Getter methods
+impl MarketplaceNetwork {
+    pub fn address(&self) -> Vec<Multiaddr> {
+        let peer_id = *self.swarm.local_peer_id();
+
+        self.swarm
+            .listeners()
+            .map(|addr| {
+                let mut addr = addr.clone();
+
+                // Add peer_id to address
+                addr.push(
+                    Protocol::P2p(peer_id)
+                );
+
+                addr
+            })
+            .collect()
+    }
+}
+
+impl MarketplaceNetwork {
     // Connect to a peer
-    pub fn connect_peer(&mut self, address: &str) -> StdResult<()> {
+    pub fn add_bootstrap_peer(&mut self, address: &str) -> StdResult<()> {
         let address: Multiaddr = address.parse()?;
 
+        // Get bootstrap peerID
+        let peer = address.iter().find_map(|protocol| {
+            match protocol {
+                Protocol::P2p(peer_id) => Some(peer_id),
+                _=> None
+            }
+        })
+        .ok_or("Peer address must include /p2p/<peer-id>")?;
+
+        // Only connect to peer if this node is not a bootstrap node
+        if peer == *self.swarm.local_peer_id() {
+            return Ok(());
+        }
+
+        // Seed the routing table with bootstrap node
+        let result = self.swarm
+            .behaviour_mut()
+            .kad
+            .add_address(&peer, address.clone());
+
+        println!("Added Bootstrap peer to DHT: {result:?}\n");
+
+        // Establish  connection
         self.swarm.dial(address)?;
 
         Ok(())
@@ -194,6 +308,30 @@ impl MarketplaceNetwork {
 
         Ok(())
     }
+    
+    fn swarm_event_autonat(&mut self, e: autonat::Event) {
+        println!("AutoNAT event: {e:?}\n");
+
+        let autonat = &self.swarm.behaviour().autonat;
+
+        // Check if node is behind a NAT
+        println!(
+            "Reachability status: {:?}\n",
+            autonat.nat_status()
+        );
+
+        // How many consistent observations
+        println!(
+            "AutoNAT confidence: {}\n",
+            autonat.confidence()
+        );
+
+        // If address is public, print it
+        println!(
+            "Detected public address: {:?}",
+            autonat.public_address()
+        );
+    }
 
     pub async fn run(mut self, mut channels: NetworkChannels) -> StdResult<()> {
         loop {
@@ -225,14 +363,45 @@ impl MarketplaceNetwork {
                             self.swarm_event_reqres(event, &channels).await?
                         }
 
+                        // Handle identify events
+                        // to add to DHT
+                        SwarmEvent::Behaviour(MarketplaceBehaviourEvent::Identify(
+                            identify::Event::Received { peer_id, info, .. }
+                        )) => {
+                            println!("Identified peer: {peer_id}\n");
+
+                            for addr in info.listen_addrs {
+                                println!("Peer {peer_id} listens on {addr}");
+
+                                let result = self.swarm
+                                    .behaviour_mut()
+                                    .kad
+                                    .add_address(&peer_id, addr);
+
+                                println!("Kadmelia address update: {result:?}\n")
+                            }
+                        }
+
+                        SwarmEvent::Behaviour(
+                            MarketplaceBehaviourEvent::Autonat(event)
+                        ) => {
+                            self.swarm_event_autonat(event)
+                        }
+
                         SwarmEvent::NewListenAddr { address, .. } => {
-                            println!("Listening on {address}");
+                            let mut address = address;
+
+                            address.push(
+                                Protocol::P2p(*self.swarm.local_peer_id())
+                            );
+
+                            println!("Listening on {address}\n");
                         }
 
                         SwarmEvent::ConnectionEstablished {
                             peer_id, ..
                         } => {
-                            println!("Connected to {peer_id}");
+                            println!("Connected to {peer_id}\n");
                         }
 
                         SwarmEvent::ConnectionClosed {
@@ -411,7 +580,7 @@ mod tests {
         let responder_peer = *responder.swarm.local_peer_id();
         let mut dial_address = responder_address;
         dial_address.push(libp2p::multiaddr::Protocol::P2p(responder_peer.into()));
-        requester.connect_peer(&dial_address.to_string())?;
+        requester.add_bootstrap_peer(&dial_address.to_string())?;
 
         let (requester_handle, _requester_inbound, requester_channels) = channel::channels(8);
         let (responder_handle, mut responder_inbound, responder_channels) = channel::channels(8);

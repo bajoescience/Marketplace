@@ -1,6 +1,6 @@
 
 
-use libp2p::{self, gossipsub, identify, kad, ping, request_response, swarm::NetworkBehaviour};
+use libp2p::{self, gossipsub, autonat, identify, kad, ping, request_response, swarm::NetworkBehaviour};
 
 use crate::codec::BorshCodec;
 
@@ -11,4 +11,5 @@ pub struct MarketplaceBehaviour {
     pub kad: kad::Behaviour<kad::store::MemoryStore>,
     pub ping: ping::Behaviour,
     pub req_res: request_response::Behaviour<BorshCodec>,
+    pub autonat: autonat::Behaviour,
 }

@@ -9,7 +9,7 @@ use marketplace_p2p::{NetworkMessage, ProtocolMessage, channel, network::Marketp
 use marketplace_primitives::{
     par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
 };
-use marketplace_wallet::{Owner};
+use marketplace_wallet::{Owner, Wallet};
 use tokio::{runtime::Builder, sync::RwLock};
 
 fn main() -> StdResult<()> {
@@ -25,19 +25,35 @@ fn main() -> StdResult<()> {
         args.next();
 
         // Host
-        let host: String = args.next().expect("Error: Provide a host");
+        // First program input
+        let host: String = args.next().expect(
+            "\nUsage: Program_name --host --node_owner_keypair_file  --network_identity_keypair_file\n"
+        );
+
+        // Marketplace Node Wallet
+        // Second program input
+        let node_identity_path = args.next().unwrap_or(
+            String::from("keys/node_wallet_keypair.bin")
+        );
+
+        // Network identity
+        // Third program input
+        let network_identity_path = args.next().unwrap_or(
+            String::from("keys/network_keypair.bin")
+        );
 
         // Get marketplace channels
         let (network_handle, mut core_inbound, network_channels) = 
             channel::channels(512);
 
         // Create network
-        let mut network = MarketplaceNetwork::new(&host, None)?;
+        let network = MarketplaceNetwork::new(
+            &host, 
+            network_identity_path
+        )?;
 
-        if &host != "9999" {
-            network.connect_peer("/ip4/127.0.0.1/tcp/9999")?
-        }
-        println!("\nMarketplace node is live\n");
+        println!("\n The Marketplace node is now live\n");
+        
 
         // Start network task
         let network_task =tokio::spawn(async move {
@@ -47,7 +63,9 @@ fn main() -> StdResult<()> {
         });
 
         // Node identity used to vote on blocks
-        let owner = Owner::new_sig();
+        let owner = Owner::SIG(
+            Wallet::load_or_create_wallet(node_identity_path)?
+        );
 
         // Test
         let genesis_block = Block::test_genesis(&owner);

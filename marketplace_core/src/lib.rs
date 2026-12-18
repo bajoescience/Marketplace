@@ -891,7 +891,7 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
 
             // Handle epoch
             self.handle_epoch().await;
-            println!("Assembling block index {} \n", prev_header.index() + 1);
+            println!("Assembling Block {} \n", prev_header.index() + 1);
 
             // Prepare a new block
             match self.propose_block().await {
