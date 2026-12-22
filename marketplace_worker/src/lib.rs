@@ -6,6 +6,7 @@
 pub mod channel;
 pub mod workers;
 
+use marketplace_wallet::Owner;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use marketplace_helpers::objects::{CONTRACT_WHITEROOM_SIZE, StdResult};
@@ -22,8 +23,8 @@ pub struct DefaultWorker {
 }
 
 impl DefaultWorker {
-    pub fn new() -> Self {
-        let (pool, receiver) = WorkerPool::new(CONTRACT_WHITEROOM_SIZE);
+    pub fn new(owner: Owner) -> Self {
+        let (pool, receiver) = WorkerPool::new(CONTRACT_WHITEROOM_SIZE, owner);
 
         Self {
             pool,

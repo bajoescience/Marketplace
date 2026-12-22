@@ -5,7 +5,7 @@ use marketplace_helpers::{
     functions, objects::{IdHash, StdResult, WU, WorkSize},
 };
 use marketplace_ledger::{Blockchain, DefaultBalances};
-use marketplace_p2p::{NetworkMessage, ProtocolMessage, channel, network::MarketplaceNetwork};
+use marketplace_p2p::{NetworkMessage, ProtocolMessage, network::MarketplaceNetwork};
 use marketplace_primitives::{
     par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
 };
@@ -63,21 +63,21 @@ fn main() -> StdResult<()> {
             }
         });
 
+        // Node identity used to vote on blocks and work
+        let owner = Owner::SIG(
+            Wallet::load_or_create_wallet(node_identity_path)?
+        );
+
         // Initialize Marketplace Worker
         let (worker_handle, worker_channel) = 
             marketplace_worker::channel::channels(512);
 
-        let worker = DefaultWorker::new();
+        let worker = DefaultWorker::new(owner.clone());
 
-        // TODO: Run Marketplace Worker
+        // Run Marketplace Worker
         let worker_task = tokio::spawn(async move {
             worker.run(worker_channel).await
         });
-
-        // Node identity used to vote on blocks
-        let owner = Owner::SIG(
-            Wallet::load_or_create_wallet(node_identity_path)?
-        );
 
         // Test
         let genesis_block = Block::test_genesis(&owner);
@@ -112,7 +112,7 @@ fn main() -> StdResult<()> {
                         req_id,
                         ..
                     } => {
-                        // TODO: Handle request
+                        // Handle request
                         if let Err(e) = core_clone.handle_request(req, req_id).await {
                             eprintln!("{}\n", e)
                         };
@@ -122,7 +122,10 @@ fn main() -> StdResult<()> {
         }
 
         network_task.abort();
+        worker_task.abort();
+
         let _ = network_task.await;
+        let _ = worker_task.await;
 
         Ok(())
     })

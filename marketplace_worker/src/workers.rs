@@ -1,18 +1,24 @@
 use std::{collections::HashMap, println, sync::{mpsc}, thread::{self}, todo};
 
+use marketplace_helpers::{functions, objects::IdHash};
 use marketplace_primitives::par_exec::{ResultPtr, WorkPtr};
 
+use marketplace_wallet::Owner;
 use tokio::sync::mpsc as tokio_mpsc;
 
-type Task = Box<dyn FnOnce() -> ResultPtr + Send + 'static>;
+type Task = Box<dyn FnOnce(Owner) -> Option<ResultPtr> + Send + 'static>;
 
-fn handle_job(job: WorkPtr) -> ResultPtr {
+fn handle_job(job: WorkPtr, owner: Owner) -> Option<ResultPtr> {
+    // Check if chosen for the Job
+    // else return None
+
     todo!()
 }
 
 pub struct WorkerPool {
+    owner: Owner,
     workers: Vec<Worker>,
-    senders: HashMap<usize, mpsc::Sender<Task>>,
+    senders: HashMap<usize, mpsc::Sender<(Task, Owner)>>,
 }
 
 impl WorkerPool {
@@ -20,10 +26,13 @@ impl WorkerPool {
     /// 
     /// The size is the number of workers
     /// 
+    /// The owner is the proving secret key used by the workers
+    /// to receive pay on jobs
+    /// 
     /// # Panics
     /// 
     /// This method panics if size is 0
-    pub fn new(size: usize) -> (Self, tokio_mpsc::Receiver<ResultPtr>) {
+    pub fn new(size: usize, owner: Owner) -> (Self, tokio_mpsc::Receiver<ResultPtr>) {
         // Worker size must not be zero
         assert!(size > 0);
 
@@ -48,6 +57,7 @@ impl WorkerPool {
         }
 
         let pool = Self {
+            owner,
             workers,
             senders,
         };
@@ -59,8 +69,8 @@ impl WorkerPool {
     /// which is called a task
     pub fn task(&self, job: WorkPtr) -> Task
     {
-        let task = Box::new(move || {
-            handle_job(job)
+        let task = Box::new(move |owner| {
+            handle_job(job, owner)
         });
 
         task
@@ -68,11 +78,19 @@ impl WorkerPool {
 
     /// Execute a Job by sending a WorkPtr
     /// to every worker in the WorkerPool
+    /// 
+    /// Every worker has a new identity for a job, that identity
+    /// is sent to the worker along with it's task
     pub fn execute(&self, job: WorkPtr) {
-        for (_, sender) in self.senders.iter() {
+        for (worker_id, sender) in self.senders.iter() {
+            // Let worker seed
+            let seed = functions::seed(&worker_id.to_be_bytes(), &job.id());
+
+            let worker_owner = self.owner.child_sig(&seed);
+
             let job = self.task(job.clone());
 
-            sender.send(job).unwrap();
+            sender.send((job, worker_owner)).unwrap();
         }
     }
 }
@@ -88,20 +106,20 @@ impl Worker {
     /// Worker can be referenced by it's id
     fn new(
         id: usize, 
-        receiver: mpsc::Receiver<Task>,
+        receiver: mpsc::Receiver<(Task, Owner)>,
         pool_sender: tokio_mpsc::Sender<ResultPtr>,
     ) -> Self {
 
         let thread = thread::spawn(move || {
             loop {
-                let job = receiver.recv().unwrap();
+                let (task, owner) = receiver.recv().unwrap();
 
                 println!("Worker {id} got a job; executing.");
                 
-                let result = job();
-
-                // Send result back to pool
-                pool_sender.blocking_send(result).unwrap();
+                if let Some(result) = task(owner) {
+                    // Send result back to pool
+                    pool_sender.blocking_send(result).unwrap();
+                };
             }
         });
 

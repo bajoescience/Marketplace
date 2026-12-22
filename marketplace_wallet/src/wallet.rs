@@ -95,18 +95,16 @@ impl Wallet {
     }
 
     /// Generate child public key using root keypair
-    pub fn child_keypair(&self, id: usize) {
+    pub fn child_keypair(&self, seed: &[u8]) -> Self {
         let root_kp = self.keypair();
 
-        // Chain code
-        let chain_code = ChainCode([0u8; 32]);
-
-        let child_secret = root_kp
+        let (child_secret, _) = root_kp
             .secret
-            .derived_key_simple(
-                chain_code, 
-                "hello world"
-            );
+            .hard_derive_mini_secret_key(None, seed);
+
+        let child_kp = child_secret.expand_to_keypair(schnorrkel::ExpansionMode::Uniform);
+
+        Wallet { key: child_kp }
 
     }
 

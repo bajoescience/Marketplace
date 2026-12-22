@@ -73,6 +73,15 @@ impl Owner {
         Self::SIG(wallet)
     }
 
+    /// Get a child owner using a seed
+    pub fn child_sig(&self, seed: &[u8]) -> Self {
+        let wallet = self.wallet();
+
+        let child_wallet = wallet.child_keypair(seed);
+
+        Owner::SIG(child_wallet)
+    }
+
     /// Build single `Owner` from secret key bytes by
     /// Create a new wallet with an existing private key
     pub fn build_from(keypair: &[u8; KEYPAIR_LENGTH]) -> AgentResult<Self> {
@@ -94,6 +103,13 @@ impl Owner {
     pub fn pk(&self) -> ID {
         match self {
             Owner::SIG(wallet) => wallet.pubkey_bytes(),
+        }
+    }
+
+    /// Return owner's wallet
+    pub fn wallet(&self) -> &Wallet {
+        match self {
+            Owner::SIG(wallet) => wallet,
         }
     }
 
