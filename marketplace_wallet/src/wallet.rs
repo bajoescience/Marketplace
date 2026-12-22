@@ -5,7 +5,7 @@ use std::{
 use marketplace_helpers::objects::{AgentResult, StdResult};
 use rand::rngs::OsRng;
 
-use schnorrkel::{KEYPAIR_LENGTH, Keypair, SecretKey};
+use schnorrkel::{KEYPAIR_LENGTH, Keypair, SecretKey, derive::{ChainCode, Derivation}};
 
 use crate::{
     helpers::{
@@ -92,6 +92,22 @@ impl Wallet {
     /// Get secret key
     pub fn secret(&self) -> &SecretKey {
         &self.key.secret
+    }
+
+    /// Generate child public key using root keypair
+    pub fn child_keypair(&self, id: usize) {
+        let root_kp = self.keypair();
+
+        // Chain code
+        let chain_code = ChainCode([0u8; 32]);
+
+        let child_secret = root_kp
+            .secret
+            .derived_key_simple(
+                chain_code, 
+                "hello world"
+            );
+
     }
 
     /// Sign a message

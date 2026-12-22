@@ -41,11 +41,11 @@ use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
 use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, message::{NetworkRequest, NetworkResponse}};
 use marketplace_primitives::{
     par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
-        Block, BlockHeader, Proposal, Validated,  voter::{validator::ValidatedWR},
+        BlockHeader, Proposal, Validated,  voter::{validator::ValidatedWR},
     },
 };
 use marketplace_wallet::{Key, Owner};
-use marketplace_worker::Worker;
+use marketplace_worker::{channel::WorkerHandle};
 use tokio::{sync::{RwLock, RwLockReadGuard, RwLockWriteGuard}, task::JoinHandle, time};
 
 /// This is the `Core` data structure that manages the state of the Marketplace node.
@@ -66,13 +66,14 @@ pub struct Core<B: Balances + Send + Sync> {
     // Mempool containing finalized contracts
     mempool: Mempool,
 
-    // Worker that executes a VDF, and a Job
-
     // Node authentication
     owner: Owner,
 
     // Network to broadcast messages
     network: NetworkHandle,
+
+    // Worker that executes a VDF, and a Job
+    worker: Option<WorkerHandle>,
 
     // Sync final future
     sync_final: Mutex<Option<JoinHandle<()>>>,
@@ -89,7 +90,12 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     ///
     /// The `owner` is used to authenticate a node, and it is used to vote
     /// as proposer or validator of blocks on the network.
-    pub fn new(chain: Arc<RwLock<Blockchain<B>>>, owner: Owner, network: NetworkHandle) -> Arc<Self> {
+    pub fn new(
+        chain: Arc<RwLock<Blockchain<B>>>, 
+        owner: Owner, 
+        network: NetworkHandle,
+        worker: Option<WorkerHandle>,
+    ) -> Arc<Self> {
         // Initialize the blockchain as the dead state
 
         // TODO: Update chain with blocks from network first
@@ -110,6 +116,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             mempool,
             owner,
             network,
+            worker,
             sync_final: Mutex::new(None),
         });
 
@@ -1041,7 +1048,7 @@ mod tests {
         tokio::spawn(async move {
             while network_channels.outbound.recv().await.is_some() {}
         });
-        let core = Core::new(chain, Owner::new_sig(), network_handle);
+        let core = Core::new(chain, Owner::new_sig(), network_handle, None);
 
         (path, runtime, core)
     }
@@ -1062,7 +1069,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime_guard = runtime.enter();
         let (network_handle, _inbound, network_channels) = channel::channels(16);
-        let core = Core::new(chain, Owner::new_sig(), network_handle);
+        let core = Core::new(chain, Owner::new_sig(), network_handle, None);
 
         (path, runtime, core, network_channels.outbound)
     }
@@ -1087,7 +1094,7 @@ mod tests {
         tokio::spawn(async move {
             while network_channels.outbound.recv().await.is_some() {}
         });
-        let core = Core::new(chain, owner.clone(), network_handle);
+        let core = Core::new(chain, owner.clone(), network_handle, None);
 
         (path, runtime, core)
     }
@@ -1590,7 +1597,7 @@ mod tests {
         let _runtime_guard = runtime.enter();
         let (network_handle, _inbound, network_channels) = channel::channels(16);
         let mut commands = network_channels.outbound;
-        let core = Core::new(chain, owner.clone(), network_handle);
+        let core = Core::new(chain, owner.clone(), network_handle, None);
         let genesis_header = with_chain(&core, |chain| chain.latest_header());
         let local_block = Block::empty(&genesis_header);
         let local_info = consensused_blockinfo(&core, local_block, 0, None);

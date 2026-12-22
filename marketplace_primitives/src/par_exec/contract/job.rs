@@ -234,7 +234,8 @@ impl JobContract {
         }
 
         // Verify result WRProof
-        let seed = functions::wr_seed(&workptr.id(), result.wr_proof().pk_bytes());
+        let seed = functions::wr_seed(
+            &workptr.id(), result.wr_proof().pk_bytes());
 
         // Get difficulty using VRF_T and total work size
         // according to the Whitepaper (Page 4)

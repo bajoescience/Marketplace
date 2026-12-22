@@ -10,6 +10,7 @@ use marketplace_primitives::{
     par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
 };
 use marketplace_wallet::{Owner, Wallet};
+use marketplace_worker::DefaultWorker;
 use tokio::{runtime::Builder, sync::RwLock};
 
 fn main() -> StdResult<()> {
@@ -42,9 +43,9 @@ fn main() -> StdResult<()> {
             String::from("keys/network_keypair.bin")
         );
 
-        // Get marketplace channels
+        // Get marketplace network channels
         let (network_handle, mut core_inbound, network_channels) = 
-            channel::channels(512);
+            marketplace_p2p::channel::channels(512);
 
         // Create network
         let network = MarketplaceNetwork::new(
@@ -58,8 +59,19 @@ fn main() -> StdResult<()> {
         // Start network task
         let network_task =tokio::spawn(async move {
             if let Err(e) = network.run(network_channels).await {
-                eprintln!("Netwwork has stopped: {}\n", e)
+                eprintln!("Network has stopped: {}\n", e)
             }
+        });
+
+        // Initialize Marketplace Worker
+        let (worker_handle, worker_channel) = 
+            marketplace_worker::channel::channels(512);
+
+        let worker = DefaultWorker::new();
+
+        // TODO: Run Marketplace Worker
+        let worker_task = tokio::spawn(async move {
+            worker.run(worker_channel).await
         });
 
         // Node identity used to vote on blocks
@@ -77,7 +89,12 @@ fn main() -> StdResult<()> {
             genesis_block.clone()
         ).unwrap()));
 
-        let core = Core::new(Arc::clone(&chain), owner.clone(), network_handle);
+        let core = Core::new(
+            Arc::clone(&chain), 
+            owner.clone(), 
+            network_handle,
+            Some(worker_handle)
+        );
 
         while let Some(msg) = core_inbound.recv().await {
             let core_clone = Arc::clone(&core);

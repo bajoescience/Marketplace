@@ -143,8 +143,9 @@ pub fn casual_fee_price(amount: WU) -> WU {
     amount / MIN_WORK_SIZE.ten_fold()
 }
 
-// Get a Whiteroom seed using hash of work_ptr_id and pub key
+/// Get a Whiteroom seed using hash of WorkPtr id and pub key
 pub fn wr_seed(work_ptr_id: &[u8], pk: &[u8]) -> ID {
+
     seed(work_ptr_id, pk)
 }
 
