@@ -12,7 +12,7 @@ pub use self::contract::{Contract, JobContract, TxContract};
 pub use self::result::{ResultInfo, ResultPtr};
 pub use self::tx::{Tx, TxIdentifier, TxOpt, TxOptRef};
 pub use self::whiteroom::{WRVote, Whiteroom};
-pub use self::work::{ExecuteTime, WorkPtr};
+pub use self::work::{ExecuteTime, WorkPtr, WorkIpt};
 
 #[cfg(test)]
 mod tests {

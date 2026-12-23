@@ -5,6 +5,7 @@
 //! RISC-V Virtual Machine
 pub mod channel;
 pub mod workers;
+pub mod polkavm;
 
 use marketplace_wallet::{Key, Owner};
 use tokio::sync::mpsc as tokio_mpsc;

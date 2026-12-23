@@ -7,7 +7,7 @@ use marketplace_helpers::{
 use marketplace_ledger::{Blockchain, DefaultBalances};
 use marketplace_p2p::{NetworkMessage, ProtocolMessage, network::MarketplaceNetwork};
 use marketplace_primitives::{
-    par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
+    par_exec::{ExecuteTime, JobContract, TxOptRef, WorkIpt, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
 };
 use marketplace_wallet::{Owner, Wallet};
 use marketplace_worker::DefaultWorker;
@@ -155,22 +155,26 @@ fn test_db(name: &str) -> PathBuf {
 }
 
 fn new_job(owner: &Owner, block: &Block) -> ProtocolMessage {
-    let work_addr = functions::dum_bytes();
+    let work_ipt = functions::dum_bytes().to_vec();
     let money_size = WorkSize::build(WU::GDB()).unwrap();
 
     let txs = block.body().ctrs().get(0).unwrap().txs();
     let tx = txs.get(0).unwrap();
     let tx_opt = tx.opts().get(0).unwrap();
+    let gas = WorkSize::build(tx_opt.amount()).unwrap();
 
     let ipts = WorkPtrIpts {
         utxos: vec![TxOptRef::new(tx.id(), 0)],
-        size: WorkSize::build(tx_opt.amount()).unwrap()
+        size: gas
     };
     let remainder = owner.as_lock();
 
     let workptr = WorkPtr::new(
-        work_addr,
-        money_size,
+        WorkIpt {
+            gas,
+            stall: functions::dum_bytes(),
+            ipt: work_ipt
+        },
         ipts,
         remainder,
         *block.header(),

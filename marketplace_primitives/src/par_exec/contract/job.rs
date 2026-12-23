@@ -5,7 +5,7 @@ use std::{
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::{
-    functions::{self, vdf_difficulty},
+    functions::{self},
     objects::{AgentResult, CONTRACT_WHITEROOM_SIZE, ID, IdHash, WU, WorkSize},
 };
 use marketplace_wallet::{Key, Lock, crypto::Crypto};
@@ -336,8 +336,11 @@ pub mod tests {
         };
 
         WorkPtr::new(
-            dum_bytes(),
-            work_pay().1,
+            crate::par_exec::WorkIpt { 
+                ipt: dum_bytes().to_vec(), 
+                stall: dum_bytes(), 
+                gas: work_pay().1,
+            },
             ipts,
             owner.as_wr_lock(),
             blk_hdr,
@@ -352,7 +355,7 @@ pub mod tests {
             .attempt_wr(&wr_seed(&work_id, &wr_owner.pk()), vdf_diff)
             .unwrap();
 
-        let result = ResultInfo::new(dum_bytes(), work_pay().1);
+        let result = ResultInfo::new(dum_bytes().to_vec(), work_pay().1);
 
         ResultPtr::new(
             work_id,

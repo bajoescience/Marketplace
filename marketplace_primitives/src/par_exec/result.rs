@@ -18,8 +18,8 @@ use marketplace_wallet::{Lock, crypto::WRProof};
 /// whiteroom members should agree on.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct ResultInfo {
-    // Result hash of work executed
-    opt_hash: ID,
+    // Result work executed
+    opt: Vec<u8>,
 
     // WU spent
     spent: WorkSize,
@@ -27,12 +27,12 @@ pub struct ResultInfo {
 
 impl ResultInfo {
     // New result
-    pub fn new(opt_hash: ID, spent: WorkSize) -> Self {
-        Self { opt_hash, spent }
+    pub fn new(opt: Vec<u8>, spent: WorkSize) -> Self {
+        Self { opt, spent }
     }
 
-    pub fn opt_hash(&self) -> ID {
-        self.opt_hash
+    pub fn opt(&self) -> &[u8] {
+        &self.opt
     }
 
     pub fn spent(&self) -> WorkSize {
@@ -241,7 +241,7 @@ mod tests {
         objects::{VRF_T, WU},
     };
     use marketplace_wallet::{Owner, crypto::Crypto};
-    use std::assert_eq;
+    use std::{assert_eq, vec};
 
     pub fn wr_proof(owner: &Owner, vrf_t: VRF_T) -> WRProof {
         let crypto = Crypto::new(owner);
@@ -255,7 +255,7 @@ mod tests {
 
     fn res_ptr(spent: WorkSize, owner: &Owner, wr_proof: WRProof) -> ResultPtr {
         let result = ResultInfo {
-            opt_hash: dum_bytes(),
+            opt: dum_bytes().to_vec(),
             spent,
         };
 
@@ -276,12 +276,12 @@ mod tests {
         let work_id = [8u8; 32];
         let address = [9u8; 32];
         let spent = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
-        let result = ResultInfo::new(result_hash, spent);
+        let result = ResultInfo::new(result_hash.to_vec(), spent);
         let proof = wr_proof(&owner, [2; 32]);
         let result_ptr = ResultPtr::new(work_id, result, proof, address, owner.as_wr_lock());
 
         assert_eq!(result_ptr.work_id(), work_id);
-        assert_eq!(result_ptr.result().opt_hash(), result_hash);
+        assert_eq!(result_ptr.result().opt(), result_hash);
         assert_eq!(result_ptr.result().spent().into(), spent.into());
         assert_eq!(result_ptr.res_addr(), &address);
         assert_eq!(result_ptr.witness(), owner.as_wr_lock());
@@ -293,7 +293,7 @@ mod tests {
     fn result_pointers_compare_result_information() {
         let owner = Owner::new_sig();
         let spent = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
-        let result = ResultInfo::new([4u8; 32], spent);
+        let result = ResultInfo::new(vec![4u8; 32], spent);
         let proof = wr_proof(&owner, [2; 32]);
         let first = ResultPtr::new(
             [1u8; 32],
@@ -311,7 +311,7 @@ mod tests {
         );
         let different = ResultPtr::new(
             [5u8; 32],
-            ResultInfo::new([6u8; 32], spent),
+            ResultInfo::new(vec![6u8; 32], spent),
             proof,
             [7u8; 32],
             owner.as_wr_lock(),

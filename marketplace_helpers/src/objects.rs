@@ -280,6 +280,20 @@ impl PartialEq for WorkSize {
     }
 }
 
+impl Into<i64> for WorkSize {
+    fn into(self) -> i64 {
+        // the max worksize is not greater than 
+        // the max i64 anyway.
+        self.into().inner() as i64
+    }
+}
+
+impl From<i64> for WorkSize {
+    fn from(value: i64) -> Self {
+        Self(WU(value as u128))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

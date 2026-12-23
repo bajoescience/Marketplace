@@ -26,11 +26,38 @@ pub enum ExecuteTime {
     AT(u64),
 }
 
-// Store workptr ipts
+// Store workptr tx ipts
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct WorkPtrIpts {
     pub utxos: Vec<TxOptRef>,
     pub size: WorkSize,
+}
+
+// Work inputs
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
+pub struct WorkIpt {
+    // Stall input
+    pub ipt: Vec<u8>,
+
+    // Amount staked in goldcoin
+    pub gas: WorkSize,
+
+    // Stall cid that can be used to fetch it
+    pub stall: ID,
+}
+
+impl WorkIpt {
+    pub fn ipt(&self) -> &[u8] {
+        &self.ipt
+    }
+
+    pub fn stall(&self) -> ID {
+        self.stall
+    }
+
+    pub fn gas(&self) -> WorkSize {
+        self.gas
+    }
 }
 
 /// # Work Pointer `WorkPtr`
@@ -82,11 +109,8 @@ pub struct WorkPtrIpts {
 /// ```
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct WorkPtr {
-    // Address of where work is stored
-    work_addr: WorkAddr,
-
-    // Amount staked in goldcoin
-    size: WorkSize,
+    // Work inputs
+    work_ipt: WorkIpt,
 
     // Employer UTXOs
     ipts: WorkPtrIpts,
@@ -148,16 +172,14 @@ impl WorkPtr {
     /// );
     /// ```
     pub fn new(
-        work_addr: ID,
-        size: WorkSize,
+        work_ipt: WorkIpt,
         ipts: WorkPtrIpts,
         remainder: Lock,
         blk_hdr: BlockHeader,
         do_at: ExecuteTime,
     ) -> Self {
         Self {
-            work_addr,
-            size,
+            work_ipt,
             ipts,
             blk_hdr,
             do_at,
@@ -168,12 +190,12 @@ impl WorkPtr {
 
 // Getter methods
 impl WorkPtr {
-    pub fn work_addr(&self) -> &ID {
-        &self.work_addr
+    pub fn work_ipt(&self) -> &WorkIpt {
+        &self.work_ipt
     }
 
     pub fn work_size(&self) -> WorkSize {
-        self.size
+        self.work_ipt().gas
     }
 
     // Inputs
@@ -227,22 +249,25 @@ use super::*;
 
         let work_addr = [1u8; 32];
         let blk_hdr = *Block::genesis().header();
-        let size = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
+        let gas = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
         let ipts = WorkPtrIpts {
             utxos: vec![TxOptRef::new([255; 32], 0)],
-            size
+            size: gas
         };
         let work_ptr = WorkPtr::new(
-            work_addr,
-            size,
+            WorkIpt{
+                ipt: work_addr.to_vec(),
+                stall: work_addr,
+                gas
+            },
             ipts.clone(),
             owner.as_lock(),
             blk_hdr,
             ExecuteTime::AFTER(10),
         );
 
-        assert_eq!(work_ptr.work_addr(), &work_addr);
-        assert_eq!(work_ptr.work_size().into(), size.into());
+        assert_eq!(work_ptr.work_ipt().ipt, &work_addr);
+        assert_eq!(work_ptr.work_size().into(), gas.into());
         assert_eq!(&work_ptr.ipts().utxos, &ipts.utxos);
         assert_eq!(work_ptr.blk_hdr(), Block::genesis().header());
         assert!(matches!(work_ptr.do_at(), ExecuteTime::AFTER(10)));
