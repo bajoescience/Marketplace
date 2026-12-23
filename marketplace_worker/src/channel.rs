@@ -1,15 +1,15 @@
 use marketplace_helpers::objects::StdResult;
-use marketplace_primitives::par_exec::{ResultPtr, WorkPtr};
-use tokio::sync::mpsc;
+use marketplace_primitives::par_exec::{JobContract, ResultPtr};
+use marketplace_wallet::Key;
+use tokio::sync::mpsc::{self, Receiver};
 
 /// What Core uses to communicate to Worker
 pub struct WorkerHandle {
-    pub inbound: mpsc::Receiver<ResultPtr>,
-    pub outbound: mpsc::Sender<WorkPtr>,
+    pub outbound: mpsc::Sender<JobContract>,
 }
 
 impl WorkerHandle {
-    pub async fn send_job(&self, job: WorkPtr) -> StdResult<()> {
+    pub async fn send_job(&self, job: JobContract) -> StdResult<()> {
         self.outbound
             .send(job)
             .await?;
@@ -20,12 +20,12 @@ impl WorkerHandle {
 
 // What Worker uses to communicate with Core
 pub struct WorkerChannels {
-    pub inbound: mpsc::Receiver<WorkPtr>,
-    pub outbound: mpsc::Sender<ResultPtr>,
+    pub inbound: mpsc::Receiver<JobContract>,
+    pub outbound: mpsc::Sender<(ResultPtr, Key)>,
 }
 
 // Create two communication channels
-pub fn channels(cap: usize) -> (WorkerHandle, WorkerChannels) {
+pub fn channels(cap: usize) -> (WorkerHandle, Receiver<(ResultPtr, Key)>, WorkerChannels) {
     // Outbound: Worker -> Core
     let (out_tx, out_rx) = mpsc::channel(cap);
 
@@ -33,7 +33,6 @@ pub fn channels(cap: usize) -> (WorkerHandle, WorkerChannels) {
     let (in_tx, in_rx) = mpsc::channel(cap);
 
     let worker_handle = WorkerHandle {
-        inbound: out_rx,
         outbound: in_tx,
     };
 
@@ -42,5 +41,5 @@ pub fn channels(cap: usize) -> (WorkerHandle, WorkerChannels) {
         outbound: out_tx,
     };
 
-    (worker_handle, worker_channels)
+    (worker_handle, out_rx, worker_channels)
 }

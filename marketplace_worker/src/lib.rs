@@ -6,11 +6,11 @@
 pub mod channel;
 pub mod workers;
 
-use marketplace_wallet::Owner;
+use marketplace_wallet::{Key, Owner};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use marketplace_helpers::objects::{CONTRACT_WHITEROOM_SIZE, StdResult};
-use marketplace_primitives::par_exec::{ResultPtr, WorkPtr};
+use marketplace_primitives::par_exec::{JobContract, ResultPtr, WorkPtr};
 
 use crate::{channel::WorkerChannels, workers::WorkerPool};
 pub trait Worker {}
@@ -19,7 +19,7 @@ pub trait Worker {}
 /// which stores 25 running workers
 pub struct DefaultWorker {
     pool: WorkerPool,
-    receiver: tokio_mpsc::Receiver<ResultPtr>
+    receiver: tokio_mpsc::Receiver<(ResultPtr, Key)>
 }
 
 impl DefaultWorker {
@@ -35,7 +35,7 @@ impl DefaultWorker {
     /// Listen to jobs and execute them
     pub async fn listen(
         pool: WorkerPool, 
-        mut inbound: tokio::sync::mpsc::Receiver<WorkPtr>,
+        mut inbound: tokio::sync::mpsc::Receiver<JobContract>,
     ) -> StdResult<()> {
         while let Some(job) = inbound.recv().await {
             pool.execute(job);
@@ -46,8 +46,8 @@ impl DefaultWorker {
 
     /// Send the result of executed jobs
     pub async fn send(
-        mut results: tokio_mpsc::Receiver<ResultPtr>,
-        outbound: tokio::sync::mpsc::Sender<ResultPtr>,
+        mut results: tokio_mpsc::Receiver<(ResultPtr, Key)>,
+        outbound: tokio::sync::mpsc::Sender<(ResultPtr, Key)>,
     ) -> StdResult<()> {
         while let Some(result) = results.recv().await {
             outbound.send(result).await?;

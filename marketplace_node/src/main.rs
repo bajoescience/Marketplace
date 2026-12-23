@@ -69,7 +69,7 @@ fn main() -> StdResult<()> {
         );
 
         // Initialize Marketplace Worker
-        let (worker_handle, worker_channel) = 
+        let (worker_handle, mut result_inbound, worker_channel) = 
             marketplace_worker::channel::channels(512);
 
         let worker = DefaultWorker::new(owner.clone());
@@ -95,6 +95,17 @@ fn main() -> StdResult<()> {
             network_handle,
             Some(worker_handle)
         );
+
+        // Spawn task to listen for results from worker
+        let worker_core_clone = Arc::clone(&core);
+        let worker_results_task = tokio::spawn(async move {
+            while let Some((result, key)) = result_inbound.recv().await {
+
+                if let Err(e) = worker_core_clone.publish_resultpr(result, key).await {
+                    eprintln!("{}", e);
+                };
+            }
+        });
 
         while let Some(msg) = core_inbound.recv().await {
             let core_clone = Arc::clone(&core);
@@ -123,9 +134,11 @@ fn main() -> StdResult<()> {
 
         network_task.abort();
         worker_task.abort();
+        worker_results_task.abort();
 
         let _ = network_task.await;
         let _ = worker_task.await;
+        let _ = worker_results_task.await;
 
         Ok(())
     })

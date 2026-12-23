@@ -1,17 +1,39 @@
-use std::{collections::HashMap, println, sync::{mpsc}, thread::{self}, todo};
+use std::{collections::HashMap, format, println, sync::mpsc, thread::{self}, todo};
 
-use marketplace_helpers::{functions, objects::IdHash};
-use marketplace_primitives::par_exec::{ResultPtr, WorkPtr};
+use marketplace_helpers::{functions, objects::AgentResult};
+use marketplace_primitives::par_exec::{JobContract, ResultPtr};
 
-use marketplace_wallet::Owner;
+use marketplace_wallet::{Crypto, Key, Owner};
 use tokio::sync::mpsc as tokio_mpsc;
 
-type Task = Box<dyn FnOnce(Owner) -> Option<ResultPtr> + Send + 'static>;
+type Task = Box<dyn FnOnce(Owner) -> AgentResult<(ResultPtr, Key)> + Send + 'static>;
 
-fn handle_job(job: WorkPtr, owner: Owner) -> Option<ResultPtr> {
+fn handle_job(job: JobContract, owner: Owner) -> AgentResult<(ResultPtr, Key)> {
     // Check if chosen for the Job
     // else return None
+    let wr_seed  = functions::wr_seed(
+        &job.id(), 
+        &owner.pk()
+    );
 
+    // Attempt Whiteroom
+    let crypto = Crypto::new(&owner);
+
+    let wr_proof = crypto.attempt_wr(&wr_seed, job.vdf_diff())?;
+
+    // Check if worker has gained WR membership
+    // by checking if the VRF output is lower than threshold
+    let vrf_opt = Crypto::wr_prove(&wr_proof, &wr_seed, job.vdf_diff())?;
+
+    // If not chosen, return None
+    if !(vrf_opt < job.blk_hdr().vrf_t()) {
+        return Err(format!(
+            "Err: Worker not chosen for Job {}",
+            functions::from_bytes(&job.id())
+        ))
+    }
+
+    // Execute job
     todo!()
 }
 
@@ -32,7 +54,7 @@ impl WorkerPool {
     /// # Panics
     /// 
     /// This method panics if size is 0
-    pub fn new(size: usize, owner: Owner) -> (Self, tokio_mpsc::Receiver<ResultPtr>) {
+    pub fn new(size: usize, owner: Owner) -> (Self, tokio_mpsc::Receiver<(ResultPtr, Key)>) {
         // Worker size must not be zero
         assert!(size > 0);
 
@@ -67,7 +89,7 @@ impl WorkerPool {
 
     /// Represent a job as a closure
     /// which is called a task
-    pub fn task(&self, job: WorkPtr) -> Task
+    pub fn task(&self, job: JobContract) -> Task
     {
         let task = Box::new(move |owner| {
             handle_job(job, owner)
@@ -81,7 +103,7 @@ impl WorkerPool {
     /// 
     /// Every worker has a new identity for a job, that identity
     /// is sent to the worker along with it's task
-    pub fn execute(&self, job: WorkPtr) {
+    pub fn execute(&self, job: JobContract) {
         for (worker_id, sender) in self.senders.iter() {
             // Let worker seed
             let seed = functions::seed(&worker_id.to_be_bytes(), &job.id());
@@ -107,7 +129,7 @@ impl Worker {
     fn new(
         id: usize, 
         receiver: mpsc::Receiver<(Task, Owner)>,
-        pool_sender: tokio_mpsc::Sender<ResultPtr>,
+        pool_sender: tokio_mpsc::Sender<(ResultPtr, Key)>,
     ) -> Self {
 
         let thread = thread::spawn(move || {
@@ -116,7 +138,7 @@ impl Worker {
 
                 println!("Worker {id} got a job; executing.");
                 
-                if let Some(result) = task(owner) {
+                if let Ok(result) = task(owner) {
                     // Send result back to pool
                     pool_sender.blocking_send(result).unwrap();
                 };

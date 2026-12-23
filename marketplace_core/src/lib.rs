@@ -244,6 +244,19 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 
         Ok(())
     }
+
+    // Publish ResultPtr Received from the Worker
+    pub async fn publish_resultpr(self: &Arc<Self>, result: ResultPtr, key: Key) -> AgentResult<()> {
+        self.handle_result_ptr(result.clone(), key.clone()).await?;
+
+        // Send Results
+        self.network.broadcast(
+            ProtocolMessage::Result(result, key)
+        ).await
+        .expect("Error: Unable to send ResultPtr to network");
+
+        Ok(())
+    }
 }
 
 // Handle network messages
@@ -290,9 +303,6 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             self.read_from_chain().await.get_workptr_utxos(&jobctr)?
         };
 
-        // Store job contract in jobs to be handled
-        self.jobs.add_contract(jobctr, utxos);
-
         // If workptr is recent, execute it with worker
         let is_recent = {
             self.read_from_chain().await.is_recent(blk_hdr.id())
@@ -300,7 +310,16 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 
         if is_recent {
             // TODO: Execute work
+            if let Some(workhandle) = &self.worker {
+                workhandle
+                    .send_job(jobctr.clone())
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
         }
+
+        // Store job contract in jobs to be handled
+        self.jobs.add_contract(jobctr, utxos);
 
         Ok(())
     }

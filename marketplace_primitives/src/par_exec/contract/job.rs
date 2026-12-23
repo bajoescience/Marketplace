@@ -140,6 +140,13 @@ impl JobContract {
         lock.unlock(key, &self.id())
     }
 
+    pub fn vdf_diff(&self) -> u64 {
+        functions::vdf_difficulty(
+            self.work().work_size().into(), 
+            self.blk_hdr().vrf_t()
+        )
+    }
+
     // Contract utxos
     pub fn utxos(&self) -> Vec<TxOpt> {
         self
@@ -240,8 +247,8 @@ impl JobContract {
         // Get difficulty using VRF_T and total work size
         // according to the Whitepaper (Page 4)
 
-        // TODO: This is to be chnaged depending on the job size
-        let diff = vdf_difficulty(self.work().work_size().into(), self.blk_hdr().vrf_t());
+        // VDF diff depending on the job size
+        let diff = self.vdf_diff();
 
         let vrf_result = Crypto::wr_prove(result.wr_proof(), &seed, diff)?;
 
