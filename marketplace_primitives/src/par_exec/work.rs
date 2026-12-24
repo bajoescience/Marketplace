@@ -36,7 +36,7 @@ pub struct WorkPtrIpts {
 // Work inputs
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct WorkIpt {
-    // Stall input
+    // Input to stall program
     pub ipt: Vec<u8>,
 
     // Amount staked in goldcoin

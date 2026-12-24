@@ -355,13 +355,12 @@ pub mod tests {
             .attempt_wr(&wr_seed(&work_id, &wr_owner.pk()), vdf_diff)
             .unwrap();
 
-        let result = ResultInfo::new(dum_bytes().to_vec(), work_pay().1);
+        let result = ResultInfo::new(Ok(dum_bytes().to_vec()), work_pay().1);
 
         ResultPtr::new(
             work_id,
             result,
             wr_proof,
-            dum_bytes(),
             wr_owner.as_wr_lock(),
         )
     }

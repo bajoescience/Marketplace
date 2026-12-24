@@ -12,6 +12,12 @@ use marketplace_helpers::{
 };
 use marketplace_wallet::{Lock, crypto::WRProof};
 
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
+pub enum ResultError {
+    InsufficientGas,
+    ExecutionFailed
+}
+
 /// # Result Info
 ///
 /// `Result Info` contains information on a execution result all
@@ -19,7 +25,7 @@ use marketplace_wallet::{Lock, crypto::WRProof};
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct ResultInfo {
     // Result work executed
-    opt: Vec<u8>,
+    opt: Result<Vec<u8>, ResultError>,
 
     // WU spent
     spent: WorkSize,
@@ -27,11 +33,11 @@ pub struct ResultInfo {
 
 impl ResultInfo {
     // New result
-    pub fn new(opt: Vec<u8>, spent: WorkSize) -> Self {
+    pub fn new(opt: Result<Vec<u8>, ResultError>, spent: WorkSize) -> Self {
         Self { opt, spent }
     }
 
-    pub fn opt(&self) -> &[u8] {
+    pub fn opt(&self) -> &Result<Vec<u8>, ResultError> {
         &self.opt
     }
 
@@ -108,9 +114,6 @@ pub struct ResultPtr {
     // ID of referenced WorkPtr
     work_id: ID,
 
-    // Address of where work result is stored
-    res_addr: WorkAddr,
-
     // Result information
     result: ResultInfo,
 
@@ -151,12 +154,10 @@ impl ResultPtr {
         work_id: ID,
         result: ResultInfo,
         wr_proof: WRProof,
-        res_addr: WorkAddr,
         witness: Lock,
     ) -> Self {
         Self {
             work_id,
-            res_addr,
             witness,
             result,
             wr_proof,
@@ -176,10 +177,6 @@ impl ResultPtr {
 
     pub fn wr_proof(&self) -> &WRProof {
         &self.wr_proof
-    }
-
-    pub fn res_addr(&self) -> &WorkAddr {
-        &self.res_addr
     }
 
     pub fn witness(&self) -> Lock {
@@ -255,7 +252,7 @@ mod tests {
 
     fn res_ptr(spent: WorkSize, owner: &Owner, wr_proof: WRProof) -> ResultPtr {
         let result = ResultInfo {
-            opt: dum_bytes().to_vec(),
+            opt: Ok(dum_bytes().to_vec()),
             spent,
         };
 
@@ -263,7 +260,6 @@ mod tests {
             dum_bytes(),
             result,
             wr_proof,
-            dum_bytes(),
             owner.as_wr_lock(),
         )
     }
@@ -274,16 +270,14 @@ mod tests {
         let owner = Owner::new_sig();
         let result_hash = [7u8; 32];
         let work_id = [8u8; 32];
-        let address = [9u8; 32];
         let spent = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
-        let result = ResultInfo::new(result_hash.to_vec(), spent);
+        let result = ResultInfo::new(Ok(result_hash.to_vec()), spent);
         let proof = wr_proof(&owner, [2; 32]);
-        let result_ptr = ResultPtr::new(work_id, result, proof, address, owner.as_wr_lock());
+        let result_ptr = ResultPtr::new(work_id, result, proof, owner.as_wr_lock());
 
         assert_eq!(result_ptr.work_id(), work_id);
-        assert_eq!(result_ptr.result().opt(), result_hash);
+        assert_eq!(*result_ptr.result().opt().as_ref().unwrap(), result_hash);
         assert_eq!(result_ptr.result().spent().into(), spent.into());
-        assert_eq!(result_ptr.res_addr(), &address);
         assert_eq!(result_ptr.witness(), owner.as_wr_lock());
         assert_eq!(result_ptr.as_vote(), result_ptr.result().id());
     }
@@ -293,27 +287,24 @@ mod tests {
     fn result_pointers_compare_result_information() {
         let owner = Owner::new_sig();
         let spent = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
-        let result = ResultInfo::new(vec![4u8; 32], spent);
+        let result = ResultInfo::new(Ok(vec![4u8; 32]), spent);
         let proof = wr_proof(&owner, [2; 32]);
         let first = ResultPtr::new(
             [1u8; 32],
             result.clone(),
             proof.clone(),
-            [2u8; 32],
             owner.as_wr_lock(),
         );
         let matching = ResultPtr::new(
             [3u8; 32],
             result,
             proof.clone(),
-            [4u8; 32],
             owner.as_wr_lock(),
         );
         let different = ResultPtr::new(
             [5u8; 32],
-            ResultInfo::new(vec![6u8; 32], spent),
+            ResultInfo::new(Ok(vec![6u8; 32]), spent),
             proof,
-            [7u8; 32],
             owner.as_wr_lock(),
         );
 
