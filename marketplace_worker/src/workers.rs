@@ -1,20 +1,18 @@
 use std::{collections::{HashMap, VecDeque}, format, pin::Pin, println, rc::Rc, sync::{Arc, Mutex, mpsc}, thread::{self}, todo};
 
 use futures_lite::future;
-use marketplace_helpers::{functions, objects::{AgentResult, IdHash, StdResult}};
+use marketplace_helpers::{functions, objects::{AgentResult, IdHash}};
 use marketplace_primitives::par_exec::{JobContract, ResultPtr};
 
 use marketplace_wallet::{Crypto, Key, Owner};
 use tokio::sync::mpsc as tokio_mpsc;
 use async_executor::LocalExecutor;
 
-use crate::{Stall, storage::AutonomiRunner};
-
 type Task = Pin<Box<dyn Future<Output = AgentResult<(ResultPtr, Key)>>  + Send + 'static>>;
 
 async fn handle_job(
     job: JobContract, 
-    stall: Stall,
+    stall_path: String,
     owner: Owner, 
     pool_sender: tokio_mpsc::Sender<(ResultPtr, Key)>
 ) -> AgentResult<(ResultPtr, Key)> {
@@ -43,7 +41,7 @@ async fn handle_job(
         ))
     }
 
-    let result = crate::polkavm::execute_guest(job.work(), stall)
+    let result = crate::polkavm::execute_guest(job.work(), stall_path)
         .await
         .map_err(|err| err.to_string())?;
 
@@ -66,7 +64,7 @@ async fn handle_job(
 pub struct WorkerPool {
     owner: Owner,
     workers: Vec<Worker>,
-    senders: HashMap<usize, mpsc::Sender<(JobContract, Stall, Owner)>>,
+    senders: HashMap<usize, mpsc::Sender<(JobContract, String, Owner)>>,
 }
 
 impl WorkerPool {
@@ -96,6 +94,8 @@ impl WorkerPool {
             let (sender, receiver) = mpsc::channel();
 
             // Store each worker
+            // and add clone a sender to allow
+            // workers to send job results
             workers.push(
                 Worker::new(worker_id, receiver, pool_sender.clone())
             );
@@ -118,14 +118,14 @@ impl WorkerPool {
     /// 
     /// Every worker has a new identity for a job, that identity
     /// is sent to the worker along with it's task
-    pub fn execute(&self, job: JobContract, stall: Stall) {
+    pub fn execute(&self, job: JobContract, stall_path: String) {
         for (worker_id, sender) in self.senders.iter() {
             // Let worker seed
             let seed = functions::seed(&worker_id.to_be_bytes(), &job.id());
 
             let worker_owner = self.owner.child_sig(&seed);
 
-            sender.send((job.clone(), stall, worker_owner)).unwrap();
+            sender.send((job.clone(), stall_path.clone(), worker_owner)).unwrap();
         }
     }
 }
@@ -149,7 +149,7 @@ impl Worker {
     /// Worker can be referenced by it's id
     fn new(
         id: usize, 
-        receiver: mpsc::Receiver<(JobContract, Stall, Owner)>,
+        receiver: mpsc::Receiver<(JobContract, String, Owner)>,
         pool_sender: tokio_mpsc::Sender<(ResultPtr, Key)>,
     ) -> Self {
 
@@ -161,7 +161,8 @@ impl Worker {
         // Listening thread that receives tasks and stores it.
         let listen_thread = thread::spawn(move || {
             loop {
-                let (job, stall, owner) = receiver.recv().unwrap();
+                let (job, stall, owner) = receiver.recv()
+                    .inspect_err(|e| eprintln!("Worker Receiver crashed with error {e}")).unwrap();
 
                 let task = Self::task(
                     job,
@@ -230,14 +231,92 @@ impl Worker {
     /// which is called a task
     pub fn task(
         job: JobContract, 
-        stall: Stall, 
+        stall_path: String, 
         owner: Owner, 
         pool_sender: tokio_mpsc::Sender<(ResultPtr, Key)>
     ) -> Task {
         let task = Box::pin(async move {
-            handle_job(job, stall, owner, pool_sender).await
+            handle_job(job, stall_path, owner, pool_sender).await
         });
 
         task
     } 
+}
+
+#[cfg(test)]
+mod tests {
+    use marketplace_helpers::{
+        functions,
+        objects::{WU, WorkSize},
+    };
+    use marketplace_primitives::{
+        par_exec::{ExecuteTime, JobContract, WorkIpt, WorkPtr, work::WorkPtrIpts},
+        sync_final::Block,
+    };
+    use marketplace_wallet::{Crypto, Owner};
+
+    use crate::Stall;
+
+    use super::{Worker, WorkerPool};
+
+    fn selected_test_job() -> (JobContract, Owner) {
+        let header = *Block::genesis().header();
+        let gas = WorkSize::build(WU::try_from(10_000).unwrap()).unwrap();
+
+        for _ in 0..16 {
+            let owner = Owner::new_sig();
+            let work = WorkPtr::new(
+                WorkIpt {
+                    ipt: vec![1],
+                    gas,
+                    stall: [9; 32],
+                },
+                WorkPtrIpts {
+                    utxos: Vec::new(),
+                    size: gas,
+                },
+                owner.as_lock(),
+                header,
+                ExecuteTime::NOW,
+            );
+            let job = JobContract::new(work);
+            let seed = functions::wr_seed(&job.id(), &owner.pk());
+            let proof = Crypto::new(&owner)
+                .attempt_wr(&seed, job.vdf_diff())
+                .expect("test worker proof generation failed");
+            let output = Crypto::wr_prove(&proof, &seed, job.vdf_diff())
+                .expect("test worker proof verification failed");
+
+            if output < header.vrf_t() {
+                return (job, owner);
+            }
+        }
+
+        panic!("could not select a test worker for the genesis threshold");
+    }
+
+    // A selected worker must report malformed guest bytes and must not publish a result.
+    #[tokio::test]
+    async fn worker_task_reports_malformed_guest_without_result() {
+        let (job, owner) = selected_test_job();
+        let (pool_sender, mut results) = tokio::sync::mpsc::channel(1);
+        let stall = Stall {
+            blob: vec![0],
+            description: "invalid test program".into(),
+            gas: WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
+            version: "test".into(),
+        };
+
+        let outcome = Worker::task(job, stall, owner, pool_sender).await;
+
+        assert!(outcome.is_err());
+        assert!(results.try_recv().is_err());
+    }
+
+    // A zero-sized worker pool must be rejected before creating worker threads.
+    #[test]
+    #[should_panic]
+    fn worker_pool_rejects_zero_workers() {
+        let _ = WorkerPool::new(0, Owner::new_sig());
+    }
 }

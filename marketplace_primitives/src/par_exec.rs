@@ -7,12 +7,12 @@ pub mod tx;
 pub mod whiteroom;
 pub mod work;
 
-pub use self::bill::Bill;
+pub use self::bill::{Bill, Bills};
 pub use self::contract::{Contract, JobContract, TxContract};
 pub use self::result::{ResultInfo, ResultPtr, ResultError};
 pub use self::tx::{Tx, TxIdentifier, TxOpt, TxOptRef};
 pub use self::whiteroom::{WRVote, Whiteroom};
-pub use self::work::{ExecuteTime, WorkPtr, WorkIpt};
+pub use self::work::{ExecuteTime, WorkPtr, WorkIpt, WorkPtrIpts};
 
 #[cfg(test)]
 mod tests {

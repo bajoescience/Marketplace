@@ -6,9 +6,9 @@ use borsh::{BorshDeserialize, BorshSerialize};
 pub use header::BlockHeader;
 use marketplace_helpers::objects::{AgentResult, ID, IdHash, WU};
 use marketplace_wallet::Owner;
-use std::{collections::HashMap, format, vec};
+use std::{format, vec};
 
-use crate::par_exec::{Bill, Contract, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef};
+use crate::par_exec::{Bill, Bills, Contract, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef};
 
 /// # Block
 ///
@@ -40,10 +40,10 @@ impl Block {
     /// the transaction fees.
     pub fn new_with_fee_tx(prev_blk_hdr: &BlockHeader, mut body: BlockBody, owner: &Owner) -> Self {
         // Store fees tx for every token type
-        let mut fee_txs = Vec::new();
+        let mut bills = Bills::new();
 
         // Get all transaction fees
-        for (tid, fees) in body.tx_fees().into_values() {
+        for (tid, fees) in body.tx_fees() {
             // Fee tx opt
             let fee_sum: WU = fees.iter()
                 .map(|(_, utxo)| utxo.amount())
@@ -57,14 +57,15 @@ impl Block {
                 .map(|(ipt, _)| ipt)
                 .collect();
 
-            fee_txs.push(
-                Tx::new(0, tid, Some(ipts), Some(vec![fee_tx_opt]))
+            bills.add_bill(
+                tid,
+                Bill::new(vec![Tx::new(0, tid, Some(ipts), Some(vec![fee_tx_opt]))], tid)
             );
         }
 
         // Fee contract containing all txs fees
         // should be added to the ned of the block
-        let fee_ctr = TxContract::new(Bill::new(fee_txs));
+        let fee_ctr = TxContract::new_from_bills(bills);
 
         body.add_ctr(Contract::TX(fee_ctr));
 
@@ -154,7 +155,7 @@ impl Block {
     }
 
     // Get all tx fees in block
-    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+    pub fn tx_fees(&self) -> Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
         self.body.tx_fees()
     }
 

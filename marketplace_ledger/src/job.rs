@@ -131,9 +131,8 @@ mod tests {
     use marketplace_helpers::objects::{AgentResult, WU, WorkSize};
     use marketplace_primitives::{
         par_exec::{
-            work::WorkPtrIpts, Contract, TxOpt, TxOptRef, ExecuteTime, JobContract, WorkPtr,
-        },
-        sync_final::{Block, BlockHeader},
+            Contract, ExecuteTime, JobContract, TxOpt, TxOptRef, WorkIpt, WorkPtr, work::WorkPtrIpts,
+        }, sync_final::{Block},
     };
     use marketplace_wallet::Owner;
 
@@ -141,12 +140,18 @@ mod tests {
 
     fn job_contract(owner: &Owner, address: u8) -> JobContract {
         let header = *Block::genesis().header();
+        let gas = WorkSize::build(WU::try_from(10_000).unwrap()).unwrap();
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [address; 32]
+        };
+
         let work = WorkPtr::new(
-            [address; 32],
-            WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: vec![TxOptRef::new([255; 32], 0)],
-                size: WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
+                size: gas,
             },
             owner.as_wr_lock(),
             header,

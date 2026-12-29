@@ -43,7 +43,7 @@ pub struct WorkIpt {
     pub gas: WorkSize,
 
     // Stall cid that can be used to fetch it
-    pub stall: ID,
+    pub stall: WorkAddr,
 }
 
 impl WorkIpt {
@@ -67,46 +67,7 @@ impl WorkIpt {
 ///
 /// It is sent to the network by an employer to initiate a `Job`
 ///
-/// The `WorkPtr` can be locked to prove ownership.
-///
-/// ## Example
-///
-/// **NOTE: The values used in this example are dummy values**
-///
-/// ```
-/// use marketplace_primitives::{
-///     par_exec::{ExecuteTime, TxOptRef, WorkPtr},
-///     sync_final::{BlockBody, BlockHeader},
-///     Verify,
-/// };
-/// use marketplace_helpers::objects::{WU, IdHash, WorkSize};
-/// use marketplace_wallet::Owner;
-///
-/// // Address of Work in Decentralized staorage
-/// let work_address = [20u8; 32];
-///
-/// // Work size of one gdc
-/// let work_size = WU::GDC();
-///
-/// // Time to execute work
-/// let do_at = ExecuteTime::NOW;
-///
-/// // Employer
-/// let employer = Owner::new_sig();
-///
-/// // ID of latest block header
-/// let blk_hdr = BlockHeader::from_genesis(&BlockBody::genesis());
-///
-/// // Create work pointer instance
-/// let mut workptr = WorkPtr::new(
-///     work_address,
-///     WorkSize::build(work_size).unwrap(),
-///     vec![TxOptRef::new([255u8; 32], 0)],
-///     employer.as_wr_lock(),
-///     blk_hdr,
-///     do_at
-/// );
-/// ```
+/// The `WorkPtr`is signed to prove ownership.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct WorkPtr {
     // Work inputs
@@ -136,19 +97,25 @@ impl WorkPtr {
     ///
     /// ```
     ///     use marketplace_primitives::{
-    ///         par_exec::{ExecuteTime, TxOptRef, WorkPtr},
+    ///         par_exec::{ExecuteTime, TxOptRef, WorkPtr, WorkPtrIpts, WorkIpt},
     ///         sync_final::{BlockBody, BlockHeader},
     ///         Verify,
     ///     };
     /// use marketplace_helpers::objects::{WU, IdHash, WorkSize};
     /// use marketplace_wallet::Owner;
-    ///
+    /// 
+    /// // Work size of one gdc
+    /// let gas = WorkSize::build(WU::GDC()).unwrap();
+    /// 
     /// // Address of Work in Decentralized staorage
     /// let work_address = [20u8; 32];
-    ///
-    /// // Work size of one gdc
-    /// let work_size = WU::GDC();
-    ///  
+    /// 
+    /// let work_ipt = WorkIpt {
+    ///     ipt: vec![0],
+    ///     gas,
+    ///     stall: work_address
+    /// };
+    /// 
     /// // Time to execute work
     /// let do_at = ExecuteTime::NOW;
     ///
@@ -156,20 +123,23 @@ impl WorkPtr {
     /// let employer = Owner::new_sig();
     ///
     /// // Ipt transaction output
-    /// let ipts = vec![TxOptRef::new([255u8; 32], 0)];
+    /// let ipts = WorkPtrIpts {
+    ///       utxos: vec![TxOptRef::new([255; 32], 0)],
+    ///        size: gas
+    /// };
     ///
     /// // ID of latest block header
     /// let blk_hdr = BlockHeader::from_genesis(&BlockBody::genesis());
     ///
     /// // Create work pointer instance
     /// let mut workptr = WorkPtr::new(
-    ///     work_address,
-    ///     WorkSize::build(work_size).unwrap(),
+    ///     work_ipt,
     ///     ipts,
     ///     employer.as_wr_lock(),
     ///     blk_hdr,
     ///     do_at
     /// );
+    /// 
     /// ```
     pub fn new(
         work_ipt: WorkIpt,

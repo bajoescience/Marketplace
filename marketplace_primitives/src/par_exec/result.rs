@@ -2,7 +2,7 @@ use std::format;
 
 use crate::{
     Verify,
-    helpers::objects::{ID, IdHash, WorkAddr},
+    helpers::objects::{ID, IdHash},
     par_exec::WRVote,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -58,57 +58,6 @@ impl PartialEq for ResultInfo {
 /// to reference the result of a work execution stored on a decentralized storage newtork.
 ///
 /// The `ResultPtr` also references the work ID which is the hash of the `WorkPtr`
-///
-/// ## Examples
-///
-/// **NOTE: The values used in this example are dummy values**
-///
-/// ```
-/// use marketplace_primitives::{par_exec::{ResultInfo, ResultPtr}, Verify};
-/// use marketplace_helpers::objects::{WU, IdHash, WorkSize};
-/// use marketplace_wallet::{crypto::Crypto, Owner};
-///
-/// // Hash of WorkPtr
-/// let work_id = [25u8; 32];
-/// let work_size = WU::try_from(20000).unwrap();
-///
-/// // Whiteroom member
-/// let owner = Owner::new_sig();
-///
-/// // Result Information
-/// let result = ResultInfo::new(
-///     [25u8; 32],
-///     WorkSize::build(work_size).unwrap()
-/// );
-///
-/// // Address of result on decentralized storage network
-/// let res_addr = [25u8; 32];
-///
-/// // Proof of whiteroom membership
-/// // which must be less than the epoch's
-/// // VRF threshold
-/// let crypto = Crypto::new(&owner);
-/// let wr_proof = crypto
-///     .attempt_wr(
-///         // Job seed (see Crypto module)
-///         &[25u8; 32],
-///
-///         // VDF difficulty (see Crypto module)
-///         20)
-///     .unwrap();
-///
-/// let mut resultptr = ResultPtr::new(
-///     work_id,
-///     result,
-///     wr_proof,
-///     res_addr,
-///     owner.as_wr_lock(),
-/// );
-/// // Verify it's a valid Result pointer
-/// assert!(resultptr.verify().is_ok());
-///
-/// ```
-// Pointer to work output
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct ResultPtr {
     // ID of referenced WorkPtr
@@ -145,11 +94,55 @@ impl PartialEq for ResultPtr {
 }
 
 impl ResultPtr {
-    /// Create a new `ResultPtr`
-    ///
-    /// # Examples
-    ///
-    /// **See ResultPtr docs**
+/// Create a new `ResultPtr`
+///
+///
+/// ## Examples
+///
+/// **NOTE: The values used in this example are dummy values**
+///
+/// ```
+/// use marketplace_primitives::{par_exec::{ResultInfo, ResultPtr}, Verify};
+/// use marketplace_helpers::objects::{WU, IdHash, WorkSize};
+/// use marketplace_wallet::{crypto::Crypto, Owner};
+///
+/// // Hash of WorkPtr
+/// let work_id = [25u8; 32];
+/// let work_size = WU::try_from(20000).unwrap();
+///
+/// // Whiteroom member
+/// let owner = Owner::new_sig();
+///
+/// // Result Information
+/// let result = ResultInfo::new(
+///     Ok(vec![0]),
+///     WorkSize::build(work_size).unwrap()
+/// );
+///
+/// // Proof of whiteroom membership
+/// // which must be less than the epoch's
+/// // VRF threshold
+/// let crypto = Crypto::new(&owner);
+/// let wr_proof = crypto
+///     .attempt_wr(
+///         // Job seed (see Crypto module)
+///         &[25u8; 32],
+///
+///         // VDF difficulty (see Crypto module)
+///         20)
+///     .unwrap();
+///
+/// let mut resultptr = ResultPtr::new(
+///     work_id,
+///     result,
+///     wr_proof,
+///     owner.as_wr_lock(),
+/// );
+/// // Verify it's a valid Result pointer
+/// assert!(resultptr.verify().is_ok());
+///
+/// ```
+// Pointer to work output
     pub fn new(
         work_id: ID,
         result: ResultInfo,

@@ -1,13 +1,13 @@
-use std::{env, eprintln, fs, path::PathBuf, println, sync::Arc, vec};
+use std::{env, eprintln, fs, path::PathBuf, println, sync::Arc};
 
 use marketplace_core::Core;
 use marketplace_helpers::{
-    functions, objects::{IdHash, StdResult, WU, WorkSize},
+    objects::{CONTRACT_WHITEROOM_SIZE, StdResult},
 };
 use marketplace_ledger::{Blockchain, DefaultBalances};
-use marketplace_p2p::{NetworkMessage, ProtocolMessage, network::MarketplaceNetwork};
+use marketplace_p2p::{NetworkMessage, network::MarketplaceNetwork};
 use marketplace_primitives::{
-    par_exec::{ExecuteTime, JobContract, TxOptRef, WorkIpt, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
+    sync_final::Block,
 };
 use marketplace_wallet::{Owner, Wallet};
 use marketplace_worker::DefaultWorker;
@@ -72,7 +72,7 @@ fn main() -> StdResult<()> {
         let (worker_handle, mut result_inbound, worker_channel) = 
             marketplace_worker::channel::channels(512);
 
-        let worker = DefaultWorker::new(owner.clone());
+        let worker = DefaultWorker::new(owner.clone(), CONTRACT_WHITEROOM_SIZE).await?;
 
         // Run Marketplace Worker
         let worker_task = tokio::spawn(async move {
@@ -152,40 +152,4 @@ fn test_db(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_file(&path);
     path
-}
-
-fn new_job(owner: &Owner, block: &Block) -> ProtocolMessage {
-    let work_ipt = functions::dum_bytes().to_vec();
-    let money_size = WorkSize::build(WU::GDB()).unwrap();
-
-    let txs = block.body().ctrs().get(0).unwrap().txs();
-    let tx = txs.get(0).unwrap();
-    let tx_opt = tx.opts().get(0).unwrap();
-    let gas = WorkSize::build(tx_opt.amount()).unwrap();
-
-    let ipts = WorkPtrIpts {
-        utxos: vec![TxOptRef::new(tx.id(), 0)],
-        size: gas
-    };
-    let remainder = owner.as_lock();
-
-    let workptr = WorkPtr::new(
-        WorkIpt {
-            gas,
-            stall: functions::dum_bytes(),
-            ipt: work_ipt
-        },
-        ipts,
-        remainder,
-        *block.header(),
-        ExecuteTime::NOW,
-    );
-
-    // Sign workptr using owner
-    let key = owner.sign(&workptr.id());
-
-    let mut jobctr = JobContract::new(workptr);
-    jobctr.add_auth(owner.as_lock(), key);
-
-    ProtocolMessage::Job(jobctr)
 }

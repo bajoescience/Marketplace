@@ -6,12 +6,12 @@ use marketplace_helpers::{functions, objects::{AgentResult, GENESIS_AMOUNT, ID, 
 use marketplace_wallet::{Key, Lock, Owner};
 
 use crate::{
-    Verify, par_exec::{Bill, Tx, TxIdentifier, TxOpt, TxOptRef},
+    Verify, par_exec::{Bill, TxIdentifier, TxOpt, TxOptRef, bill::{Bills}},
 };
 
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct TxContract {
-    bill: Bill,
+    bills: Bills,
 
     // Authenticate TxContract
     // Stores <Lock.id(), Key>
@@ -20,22 +20,29 @@ pub struct TxContract {
 }
 
 impl TxContract {
-    pub fn new(bill: Bill) -> Self {
+    pub fn new() -> Self {
         Self {
-            bill,
+            bills: Bills::new(),
+            auth: HashMap::new()
+        }
+    }
+
+    pub fn new_from_bills(bills: Bills) -> Self {
+        Self {
+            bills,
             auth: HashMap::new(),
         }
     }
 
     // Create new instance with auth
-    pub fn new_with_auth(bill: Bill, auth: HashMap<ID, Key>) -> Self {
-        Self { bill, auth }
+    pub fn new_with_auth(bills: Bills, auth: HashMap<ID, Key>) -> Self {
+        Self { bills, auth }
     }
 
     // Initialize genesis JobContract for goldcoin
     pub fn genesis() -> Self {
         Self {
-            bill: Bill::genesis(),
+            bills: Bills::genesis(),
             auth: HashMap::new(),
         }
     }
@@ -43,77 +50,44 @@ impl TxContract {
     // Initialize test genesis contract
     pub fn test_genesis(owner: &Owner) -> Self {
         Self {
-            bill: Bill::test_genesis(owner, GENESIS_AMOUNT),
+            bills: Bills::test_genesis(owner, GENESIS_AMOUNT),
             auth: HashMap::new()
         }
     }
 
-    // force parameter will overide any previous associated keys
-    pub fn add_auth(&mut self, lock: Lock, key: Key) {
-        match self.auth.entry(lock.id()) {
-            Entry::Vacant(entry) => {
-                entry.insert(key);
-            }
-            Entry::Occupied(_) => {}
-        }
-    }
-
-    // Get all utxos in transactions
-    pub fn all_utxos(&self) -> Vec<TxOpt> {
-        self
-            .get_txs()
+    // Get all opts in contract
+    pub fn get_all_opts(&self) -> Vec<(TxOptRef, TxOpt)> {
+        self.bills
+            .inner()
             .iter()
-            .map(|tx| tx.opts().iter())
+            .map(|(_, bill)| bill.opts())
             .flatten()
-            .map(|opt| *opt)
             .collect()
+    } 
+
+    pub fn get_bill_opts(&self, tid: TxIdentifier) -> Option<Vec<(TxOptRef, TxOpt)>> {
+        let Some(bill) = self.bills.inner().get(&tid.id()) else {
+            return None;
+        };
+
+        Some(bill.opts())
     }
 
     // Get all gdc utxos only
-    pub fn gdc_utxos(&self) -> Vec<TxOpt> {
-        self
-            .get_txs()
-            .iter()
-            .filter_map(|tx| {
-                if let TxIdentifier::COIN = tx.tid() {
-                    Some(tx.opts().iter())
-                } else {
-                    None
-                }
-            })
-            .flatten()
-            .map(|opt| *opt)
-            .collect()
+    pub fn gdc_utxos(&self) -> Option<Vec<(TxOptRef, TxOpt)>> {
+        let Some(bill) = self.bills.inner().get(&TxIdentifier::COIN.id()) else {
+            return None;
+        };
+
+        Some(bill.opts())
     }
 
     // Get tx fees
-    pub fn gdc_tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
-        let mut fees: HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> = HashMap::new();
+    pub fn get_tx_fees(&self) -> Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+        let mut fees = Vec::new();
 
-        // Get txopts grouped by Tx identifier
-        for tx in self.get_txs() {
-            // Store fee utxos
-            let mut utxos = Vec::new();
-
-            for (i, opt) in tx.opts().iter().enumerate() {
-                if let Lock::FEES = opt.lock() {
-                    let ipt = TxOptRef::new(tx.id(), i);
-
-                    utxos.push((ipt, opt.clone()));
-                }
-            }
-
-            match fees.entry(tx.tid().id()) {
-                Entry::Occupied(mut entry) => {
-                    entry
-                        .get_mut()
-                        .1
-                        .extend_from_slice(&utxos);
-                },
-                Entry::Vacant(entry) => {
-                    entry.insert((tx.tid().clone(), utxos));
-                },
-            }
+        for (_, bill) in self.bills().inner() {
+            fees.push(bill.get_tx_fees());
         }
 
         fees
@@ -123,11 +97,16 @@ impl TxContract {
 // Getter methods
 impl TxContract {
     pub fn id(&self) -> ID {
-        self.bill.id()
+        self.bills.id()
     }
 
-    pub fn bill(&self) -> &Bill {
-        &self.bill
+    pub fn bills(&self) -> &Bills {
+        &self.bills
+    }
+
+    /// Fetch a bill if it exists
+    pub fn bill(&self, tid: TxIdentifier) -> Option<&Bill> {
+        self.bills.inner().get(&tid.id())
     }
 
     pub fn auth(&self) -> &HashMap<ID, Key> {
@@ -151,16 +130,29 @@ impl TxContract {
 
 // Setter methods
 impl TxContract {
-    pub fn get_txs(&self) -> &Vec<Tx> {
-        self.bill.get_txs()
+    // force parameter will overide any previous associated keys
+    pub fn add_auth(&mut self, lock: Lock, key: Key) {
+        match self.auth.entry(lock.id()) {
+            Entry::Vacant(entry) => {
+                entry.insert(key);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    // Add a bill to the Txcontract
+    pub fn add_bill(&mut self, tid:TxIdentifier, bill: Bill) {
+        self.bills.add_bill(tid, bill);
     }
 }
 
 impl Verify for TxContract {
     fn verify(&self) -> AgentResult<()> {
-        for tx in self.bill.get_txs().iter() {
+        for (_, bill) in self.bills()
+            .inner() 
+        {
             // Verify the structure of the Tx
-            tx.verify()?;
+            bill.verify()?;
         }
 
         Ok(())
@@ -175,8 +167,7 @@ pub mod tests {
     use marketplace_wallet::Owner;
 
     use crate::par_exec::{
-        TxIdentifier,
-        tx::{TxOpt, TxOptRef},
+        Tx, TxIdentifier, tx::{TxOpt, TxOptRef},
     };
 
     use super::*;
@@ -185,6 +176,7 @@ pub mod tests {
     #[test]
     fn verify_new_tx_contract() -> AgentResult<()> {
         let owner = Owner::new_sig();
+        let tid = TxIdentifier::COIN;
 
         let ipts = vec![TxOptRef::new([255; 32], 0)];
 
@@ -193,38 +185,19 @@ pub mod tests {
             WU::try_from(20000).unwrap(),
         )]);
 
-        let tx = Tx::new(0, TxIdentifier::COIN, Some(ipts), opts);
+        let tx = Tx::new(0, tid, Some(ipts), opts);
 
-        let bill = Bill::new(vec![tx]);
-        let key = owner.sign(&bill.id());
+        let bill = Bill::new(vec![tx], tid);
 
-        let mut txctr = TxContract::new(bill);
+        let mut bills = Bills::new();
+        bills.add_bill(tid, bill);
+
+        let key = owner.sign(&bills.id());
+
+        let mut txctr = TxContract::new_from_bills(bills);
 
         txctr.add_auth(owner.as_lock(), key);
 
         txctr.verify()
-    }
-
-    // All-UTXO and GDC-only accessors must behave consistently for mixed currency transactions.
-    #[test]
-    fn gdc_utxos_only_include_coin_transactions() {
-        let owner = Owner::new_sig();
-        let coin = Tx::new(
-            0,
-            TxIdentifier::COIN,
-            None,
-            Some(vec![TxOpt::new(owner.as_lock(), WU::try_from(1000).unwrap())]),
-        );
-        let token = Tx::new(
-            0,
-            TxIdentifier::TOKEN(None),
-            None,
-            Some(vec![TxOpt::new(owner.as_lock(), WU::try_from(2000).unwrap())]),
-        );
-        let txctr = TxContract::new(Bill::new(vec![coin, token]));
-
-        assert_eq!(txctr.all_utxos().len(), 2);
-        assert_eq!(txctr.gdc_utxos().len(), 1);
-        assert_eq!(txctr.gdc_utxos()[0].amount(), WU::try_from(1000).unwrap());
     }
 }

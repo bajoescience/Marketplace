@@ -11,7 +11,7 @@ use marketplace_helpers::{
 use marketplace_wallet::{Key, Lock, crypto::Crypto};
 
 use crate::{
-    Verify, par_exec::{ResultPtr, Tx, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr}, sync_final::BlockHeader,
+    Verify, par_exec::{Bill, Bills, ResultPtr, Tx, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr}, sync_final::BlockHeader,
 };
 
 /// Maximum whiteroom Size
@@ -104,6 +104,17 @@ impl JobContract {
         Tx::from_contract(0, self)
     }
 
+    pub fn bill(&self) -> Bill {
+        Bill::new(vec![self.get_tx()], TxIdentifier::COIN)
+    }
+
+    /// Jobcontract bills
+    pub fn bills(&self) -> Bills {
+        let mut  bills = Bills::new();
+        bills.add_bill(TxIdentifier::COIN, self.bill());
+        bills
+    }
+
     // Get first result pointer
     pub fn first_result(&self) -> Option<&ResultPtr> {
         self.output.members().next()
@@ -158,22 +169,19 @@ impl JobContract {
     }
 
     // Get tx fees
-    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
-        let mut fees = HashMap::new();
-        let mut utxos = Vec::new();
+    pub fn tx_fees(&self) -> Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+        let mut fees = Vec::new();
 
         let tx = self.get_tx();
 
         for (i, opt) in tx.opts().iter().enumerate() {
             if let Lock::FEES = opt.lock() {
                 let ipt = TxOptRef::new(tx.id(), i);
-                utxos.push((ipt, opt.clone()));
+                fees.push((ipt, opt.clone()));
             }
         }
 
-        fees.insert(tx.tid().id(), (tx.tid().clone(), utxos));
-
-        fees
+        vec![(tx.tid(), fees)]
     }
 }
 

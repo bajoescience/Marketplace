@@ -4,13 +4,13 @@
 //! storing, and updating
 //! UTXO state
 
-use std::{cell::{Ref, RefCell, RefMut}, collections::HashMap, format};
+use std::{cell::{Ref, RefCell, RefMut}, collections::{HashMap, hash_map::Entry::{self}}, format};
 
 use marketplace_helpers::{
     functions,
     objects::{AgentResult, ID, IdHash, WU},
 };
-use marketplace_primitives::par_exec::{Contract, JobContract, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, contract::voter::Voter};
+use marketplace_primitives::par_exec::{Bill, Bills, Contract, JobContract, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, contract::voter::Voter};
 use marketplace_wallet::{Lock};
 
 // Helper functin to revert utxo
@@ -29,7 +29,7 @@ pub trait Balances: Clone {
     fn new() -> Self;
 
     /// Get a UTXO using a reference and the Token type
-    /// which returns a UTXO Option.
+    /// which remove a UTXO and returns a UTXO Option.
     ///
     /// The token type is necessary because only utxo of a token type can
     /// exist in the same transaction, and it is up to the implemntor of the trait
@@ -249,30 +249,48 @@ impl<B: Balances> State<B> {
             .borrow_mut()
     }
 
-    pub fn get_tx_balances(&self, tx: &Tx) -> AgentResult<RefMut<'_, B>> {
-        let balances = match tx.tid() {
-            TxIdentifier::COIN => self.get_mut_coin_balance_list(),
-            TxIdentifier::TOKEN(tid) => {
-                let tid = tid.expect("Illegal: Token ID must exist");
+    /// Get mut txidentifier balance list
+    pub fn balance_list(&self, tid: TxIdentifier) -> Option<RefMut<'_, B>> {
+        match tid {
+            TxIdentifier::COIN => Some(self.get_mut_coin_balance_list()),
+            TxIdentifier::TOKEN(_) => {
+                RefMut::filter_map(self.tokens(), |m| {
+                    m.get_mut(&tid.id()).map(|entry| &mut entry.0)
+                }).ok()
+            }
+        }
+    }
 
-                if tx.acc_id() == tid {
-                    RefMut::filter_map(
-                        self.tokens(), 
-                        |m| {
-                        Some(&mut m.entry(tid).or_insert((B::new(), tx.opt_sum())).0)
-                    }).map_err(|_| format!("Error: Could not fetch token list"))?
-                } else {
-                    return Err(format!(
-                        "Error: Token {} does not exist",
-                        functions::from_bytes(&tid)
-                    ));
+    /// Return Bill balance list
+    /// 
+    /// Note: If a bill contains a tx that instantiates a new account token,
+    /// that tx must be the first tx in the bill
+    pub fn bill_balance_list(&self, bill: &Bill) -> AgentResult<RefMut<'_, B>> {
+        let tid = bill.get_tid();
+
+        let balances = match &tid {
+            TxIdentifier::COIN => self.get_mut_coin_balance_list(),
+            TxIdentifier::TOKEN(token_id) => {
+                if token_id.is_none() {
+                    return Err("Error: Token ID must exist".to_string().into());
                 }
+
+                RefMut::filter_map(self.tokens(), |m| match m.entry(tid.id()) {
+                    Entry::Occupied(entry) => Some(&mut entry.into_mut().0),
+                    Entry::Vacant(entry) => {
+                        let tx = bill.get_txs().first()?;
+                        tx.is_new_acc()
+                            .then(|| &mut entry.insert((B::new(), tx.opt_sum())).0)
+                    }
+                })
+                .map_err(|_| "Error: Could not fetch token list".to_string())?
             }
         };
 
         Ok(balances)
     }
 }
+
 
 // Getter methods
 impl<B: Balances> State<B> {
@@ -285,10 +303,10 @@ impl<B: Balances> State<B> {
     /// using the token id
     ///
     /// Returns Err if token does not exist
-    pub fn get_token_balance(&self, tid: ID, owner: Lock) -> AgentResult<WU> {
+    pub fn get_token_balance(&self, txid: ID, owner: Lock) -> AgentResult<WU> {
         let tokens = self.tokens();
 
-        let Some(list) = tokens.get(&tid) else {
+        let Some(list) = tokens.get(&txid) else {
             return Err(format!("Error: Token does not exist"));
         };
 
@@ -297,17 +315,19 @@ impl<B: Balances> State<B> {
 }
 
 impl<B: Balances> State<B> {
-    // Calculate sum of output vs inputs
-    pub fn compare_ipts_and_opts(&self, tx: &Tx, ref_opts: &Vec<(TxOptRef, TxOpt)>) -> AgentResult<()> {
-        // Check if sum of tx ipts and opts is equal
-        let ipt_sum = ref_opts.iter()
-            .fold(
-                WU::default(), 
-                |acc, (_, opt)| acc + opt.amount()
-            );
+    // Compare sum of output and inputs for tx
+    pub fn compare(&self, tx: &Tx, ref_opts: &Vec<(TxOptRef, TxOpt)>) -> AgentResult<()> {
+        let mut sum = WU::default();
 
-        // If ipts is not eual to opts, revert and return err
-        if ipt_sum != tx.opt_sum() {
+        for ipt in tx.ipts() {
+            for (ref_ipt, ref_opt) in ref_opts.iter() {
+                if ipt == ref_ipt {
+                    sum = sum + ref_opt.amount()
+                }
+            }
+        }
+
+        if sum != tx.opt_sum() {
             return Err(format!(
                 "Err: Tx ipts and opts not equal"
             ));
@@ -315,62 +335,188 @@ impl<B: Balances> State<B> {
 
         Ok(())
     }
-    /// Attempt to remove UTXO from state
-    pub fn get_ref_opts(
-        &self,
-        tx: &Tx,
-    ) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
-        let mut balances = self.get_tx_balances(tx)?;
 
-        // Keep track of used TxIO
-        let mut ref_opts = Vec::new();
+    // Calculate sum of output vs inputs
+    pub fn compare_ipts_and_opts(&self, bill: &Bill, ref_opts: &Vec<(TxOptRef, TxOpt)>) -> AgentResult<()> {
+        let mut txs_iter = bill.get_txs().iter();
 
-        // Get Tx outputs referenced by inputs in transaction
-        // Also, A pinned voters utxo should not exist in this balance
-        for ipt in tx.ipts().iter() {
-            let Some(opt) = balances.get(*ipt) else {
-                // If reference utxo could not be found, return
-                // all removed UTXO's and return error
-                self.revert_ref_opts(tx, ref_opts, Some(balances));
+        // Check whether the first tx is an account token initializer
+        if let TxIdentifier::TOKEN(_) = bill.get_tid() {
+            let first_tx = txs_iter.next().ok_or("Bill is empty")?;
 
-                return Err(format!(
-                    "Error: UTXO addressed by {} could not be found in Tx {}",
-                    functions::from_bytes(&ipt.id()),
-                    functions::from_bytes(&tx.id())
-                ));
-            };
-
-            // Add utxo to ref_opts
-            ref_opts.push((*ipt, opt));
+            if !first_tx.is_new_acc() {
+                self.compare(first_tx, ref_opts)?;
+            }
         }
 
-        Ok(ref_opts)
+        for tx in txs_iter {
+            self.compare(tx, ref_opts)?;
+        }
+
+        Ok(())
     }
 
-    // Try to take input UTXO's for jobcontracts
+    /// Remove the ipts of a Bill from state
+    /// and add it's opts
+    pub fn remove_ipts_with_bill(&self, bill: &Bill) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
+        // Get tid balance sheet
+        let mut balances = self.bill_balance_list(bill)?;
+
+        // Keep track of ipts
+        let mut ipts = Vec::new();
+
+        // Fetch the opt referenced by each ipt and store it
+        // in the ipts array
+        for ipt in bill.ipts() {
+            if let Some(opt) = balances.get(ipt) {
+                ipts.push((ipt, opt));
+            } else {
+                // Revert all ipts
+                Self::revert_remove_ipts_with_bill(balances, ipts);
+
+                // Return Error
+                return Err(format!(
+                    "Error: UTXO addressed by {} could not be found in Bill {}",
+                    functions::from_bytes(&ipt.id()),
+                    functions::from_bytes(&bill.id())
+                ));
+            };
+        }
+
+        Ok(ipts)
+    }
+
+    /// Remove ipts from state using bills
+    /// 
+    /// If any issues occure, roll back the removed ipts to state
+    pub fn remove_ipt_with_bills(&self, bills: &Bills) -> AgentResult<Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)>> {
+        let mut bill_ipts = Vec::new();
+
+        // For each bill, remove ipt from state
+        for (_, bill) in bills.inner() {
+            match self.remove_ipts_with_bill(bill) {
+                Ok(ipts) => bill_ipts.push((bill.get_tid(), ipts)),
+                Err(e) => {
+                    // Revert state
+                    for (tid, ipts) in bill_ipts.into_iter().rev() {
+                        let balances = self.balance_list(tid).unwrap();
+
+                        Self::revert_remove_ipts_with_bill(balances, ipts);
+                    }
+
+                    return Err(e);
+                }
+            };
+        }
+
+        Ok(bill_ipts)
+    }
+
+    // Revert remove ipts with bill
+    pub fn revert_remove_ipts_with_bill(
+        mut balances: RefMut<'_, B>,
+        ipts: Vec<(TxOptRef, TxOpt)>,
+    ) {
+        // Add each output to the corresponding
+        // owner's balance
+        for (ipt, opt) in ipts.into_iter().rev() {
+            balances.put(ipt.clone(), opt);
+        }
+    }
+
+    /// Revert remove with bills
+    /// 
+    /// This method panics if any tid does not exist
+    pub fn revert_remove_ipts_with_bills(
+        &self,
+        bill_ipts: Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)>
+    ) {
+        for (tid, ipts) in bill_ipts {
+            let balances = self.balance_list(tid)
+                .expect("Balance list should exist when reverting state");
+
+            Self::revert_remove_ipts_with_bill(balances, ipts);
+        }
+    }
+
+
+    // Revert outputs gotten from state given any error
+    pub fn revert_bill_ipts(
+        &self, 
+        bill: &Bill, 
+        ipts: Vec<(TxOptRef, TxOpt)>,
+    ) {
+        let mut balances = self.bill_balance_list(bill)
+            .expect("Illegal: Token should be created by inputs first before outputs");
+
+        // Add each output to the corresponding
+        // owner's balance
+        for (ipt, opt) in ipts.into_iter().rev() {
+            balances.put(ipt.clone(), opt);
+        }
+    }
+
+    /// Add new utxos created in transcations to state
+    /// from a bill
+    pub fn put_bill_opts(&self, bill: &Bill) {
+        // the method panics because the bill should have been
+        // registered when adding inputs
+        let mut balances = self
+            .bill_balance_list(bill)
+            .expect("Illegal: Token should exist, but not found");
+
+        let tid = bill.get_tid();
+
+        // Add each input back to the state
+        for (ipt, opt) in bill.opts().iter() {
+            // If utxo is voter owned and is a coin tx,
+            // pin utxo bu putting it in voter list
+            if let Lock::VOTER(_) = opt.lock() && let TxIdentifier::COIN = tid {
+                self.get_mut_voter_list()
+                    .put(*ipt, opt.clone());
+            } else {
+                balances.put(*ipt, opt.clone());
+            }
+        }
+    }
+
+    // Update state with all the utxos in a bill
+    pub fn put_bills_opts(&self, bills: &Bills) {
+        for (_, bill) in bills.inner() {
+            self.put_bill_opts(bill);
+        }
+    }
+}
+
+// Contract API methods
+impl<B: Balances> State<B> {
+    /// Try to take input UTXO's for jobcontracts
+    /// 
+    /// Jobs can only be created using goldcoin
     pub fn get_workptr_utxos(
         &self,
         jobctr: &JobContract,
     ) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
         // Get goldcoin utxo list, which is the only currency that work can be done with
+        let state = self;
 
-        // This is safe because we only take inputs from the
+        // This is safe because we only take inputs from an
         // incomplete transaction
-        let job_tx = jobctr.get_tx();
+        let bill = jobctr.bill();
 
-        let ref_opts= self.get_ref_opts(&jobctr.get_tx())?;
+        let bill_ipts = state.remove_ipts_with_bill(&bill)?;
 
         // Unlock each input coin
-        for (_, utxo) in &ref_opts {
+        for (_, utxo) in bill_ipts.iter() {
             if let Err(e) = jobctr.unlock_utxo(&utxo) {
                 // Revert removed utxos
-                self.revert_ref_opts(&job_tx, ref_opts, None);
+                state.revert_bill_ipts(&bill, bill_ipts);
                 return Err(e);
-            };
+            }
         }
 
-        // Check sum of ref opts is equal to workptr spent
-        let ipt_sum = ref_opts.iter()
+        // Check sum of opts in first bill is equal to workptr spent
+        let ipt_sum = bill_ipts.iter()
             .fold(
                 WU::default(), 
                 |acc, (_, opt)| acc + opt.amount()
@@ -378,78 +524,17 @@ impl<B: Balances> State<B> {
 
         if ipt_sum != jobctr.work().ipts().size.into() {
             // Revert removed utxos
-            self.revert_ref_opts(&job_tx, ref_opts, None);
+            state.revert_bill_ipts(&bill, bill_ipts);
             return Err(format!(
                 "Err: Workptr work size is not equal to Tx ipts specified"
             ))
         }
 
-        Ok(ref_opts)
+        Ok(bill_ipts)
     }
 
-    // Subtracts transaction inputs from the global state
-    // If inputs could not be found, a double spend error is assumed.
-    pub fn get_bill_utxos(&self, txctr: &TxContract) -> AgentResult<()> {
-        // Get the referenced utxos for each transaction.
-        // If any issues occur, rollback the removed
-
-        // Store each tx and corresponding utxos, so that if any
-        // rollback occurs, it can be referenced
-        let mut tx_ref_opts = Vec::new();
-
-        for tx in txctr.get_txs().iter() {
-            // Try to get ref opts for txs
-            match self.get_ref_opts(tx) {
-                Ok(ref_opts) => {
-                    // Store tx opts
-                    tx_ref_opts.push((tx, ref_opts.clone()));
-
-                    // Check that tx ipts sum is the same as opts sum
-                    if let Err(e) = self.compare_ipts_and_opts(tx, &ref_opts) {
-                        self.revert_txctr_utxos(tx_ref_opts);
-                        return Err(e);
-                    }
-
-                    // Check if txctr owns utxos
-                    for (_, utxo) in ref_opts {
-                        if let Err(e) = txctr.unlock_utxo(&utxo) {
-                            self.revert_txctr_utxos(tx_ref_opts);
-                            return Err(e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Revert state changes
-                    self.revert_txctr_utxos(tx_ref_opts);
-                    return Err(e);
-                }
-            };
-        }
-
-        Ok(())
-    }
-
-    // Revert outputs gotten from state given any error
-    pub fn revert_ref_opts(
-        &self, 
-        tx: &Tx, 
-        ref_opts: Vec<(TxOptRef, TxOpt)>,
-        balances: Option<RefMut<'_, B>>
-    ) {
-        let mut balances = match balances {
-            Some(balances) => balances,
-            None => self.get_tx_balances(tx)
-                .expect("Illegal: Token should be created by inputs first before outputs")
-        };
-
-        // Add each output to the corresponding
-        // owner's balance
-        for (ipt, opt) in ref_opts.into_iter().rev() {
-            balances.put(ipt.clone(), opt);
-        }
-    }
-
-    // Revert job contracts opts gotten from state given any error
+    
+    /// Revert jobcontract utxos
     pub fn revert_jobctr_utxos(
         &self,  
         ref_opts: Vec<(TxOptRef, TxOpt)>,
@@ -463,44 +548,56 @@ impl<B: Balances> State<B> {
         }
     }
 
-    pub fn revert_txctr_utxos(
-        &self, 
-        tx_ref_opts: Vec<(&Tx, Vec<(TxOptRef, TxOpt)>)>,
-    ) {
-        for (tx, ref_opts) in tx_ref_opts {
-            self.revert_ref_opts(tx, ref_opts, None);
-        }
-    }
+    // Subtracts transaction inputs from the global state
+    // If inputs could not be found, a double spend error is assumed.
+    pub fn get_txctr_utxos(&self, txctr: &TxContract) -> AgentResult<Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)>> {
+        // Get the referenced utxos for each transaction.
+        // If any issues occur, rollback the removed utxos
+        let state = self;
+        let bills = txctr.bills();
 
-    // Add utxo to state
-    pub fn put_opts(&self, tx: &Tx) {
-        let mut balances = self
-            .get_tx_balances(tx)
-            .expect("Illegal: Token should exist, but not found");
+        // Fetch Bill ipts and their corresponding referenced opts
+        let bill_ipts = state.remove_ipt_with_bills(bills)?;
 
-        // Add each input back to the state
-        for (index, utxo) in tx.opts().iter().enumerate() {
-            let ipt = TxOptRef::new(tx.id(), index);
+        for (tid, bill_ipt) in bill_ipts.iter() {
+            // Bills should always contain a bill with tid
+            // because the tid was derived from the bill.
+            let bill = bills.inner().get(&tid.id()).unwrap();
 
-            // If utxo is voter owned and is a coin tx,
-            // pin utxo bu putting it in voter list
-            if let Lock::VOTER(_) = utxo.lock() && let TxIdentifier::COIN = tx.tid() {
-                self.get_mut_voter_list()
-                    .put(ipt, utxo.clone());
-            } else {
-                balances.put(ipt, utxo.clone());
+            // Check that tx ipts sum is the same as opts sum
+            if let Err(e) = state.compare_ipts_and_opts(bill, bill_ipt) {
+                state.revert_remove_ipts_with_bills(bill_ipts);
+                return Err(e);
+            }
+
+            // Check if txctr owns utxos
+            for (_, utxo) in bill_ipt {
+                if let Err(e) = txctr.unlock_utxo(&utxo) {
+                    state.revert_remove_ipts_with_bills(bill_ipts);
+                    return Err(e);
+                }
+
             }
         }
+
+        Ok(bill_ipts)
     }
 
-    pub fn remove_ctr_ipt(&mut self, ctr: &Contract) -> AgentResult<()> {
+    pub fn revert_txctr_utxos(
+        &self, 
+        bill_ipts: Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)>,
+    ) {
+        self.revert_remove_ipts_with_bills(bill_ipts);
+    }
+
+    pub fn remove_ctr_ipt(&self, ctr: &Contract) -> AgentResult<()> {
         // Remove contract ipts from state
         match ctr {
             Contract::JOB(jobctr) => {
                 self.get_workptr_utxos(jobctr)?;
             },
             Contract::TX(txctr) => {
-                self.get_bill_utxos(txctr)?;
+                self.get_txctr_utxos(txctr)?;
             },
             _ => ()
         }
@@ -508,20 +605,29 @@ impl<B: Balances> State<B> {
         Ok(())
     }
 
+    // Update state with ctr full
+    pub fn update_ctr_full(&self, ctr: &Contract) -> AgentResult<()> {
+        self.remove_ctr_ipt(ctr)?;
+
+        self.add_ctr_opt(ctr)
+    }
+
     /// Update state with ctr
     /// This only done
     /// when adding new finalized blocks
-    pub fn add_ctr_opt(&mut self, ctr: &Contract) -> AgentResult<()> {
+    pub fn add_ctr_opt(&self, ctr: &Contract) -> AgentResult<()> {
+        let state = self;
+
         match ctr {
             Contract::JOB(jobctr) => {
-                let tx = jobctr.get_tx();
-                self.put_opts(&tx);
+                let bills = jobctr.bills();
+                state.put_bills_opts(&bills);
             }
             Contract::TX(txctr) => {
-                for tx in txctr.get_txs() {
-                    self.put_opts(tx);
-                }
+                let bills = txctr.bills();
+                state.put_bills_opts(bills);
             }
+
             // Pin or unpin a voter utxo
             // Pinned utxos cannot be spent but can be used to vote
             // Unpinned utxos can be spent but cannot be used to vote
@@ -529,7 +635,7 @@ impl<B: Balances> State<B> {
             // default balance
             Contract::VOTER(voter_ctr) => {
                 let Voter {ipt} = voter_ctr.voter();
-                let mut voter_list = self.get_mut_voter_list();
+                let mut voter_list = state.get_mut_voter_list();
 
                 // Get utxo from voter list if it exists
                 // and unpin
@@ -544,18 +650,11 @@ impl<B: Balances> State<B> {
                 }
 
                 // Add utxo to default coin state so that it can be spent
-                self.get_mut_coin_balance_list().put(*ipt, utxo);
+                state.get_mut_coin_balance_list().put(*ipt, utxo);
             }
         }
 
         Ok(())
-    }
-
-    // Update state with ctr full
-    pub fn update_ctr_full(&mut self, ctr: &Contract) -> AgentResult<()> {
-        self.remove_ctr_ipt(ctr)?;
-
-        self.add_ctr_opt(ctr)
     }
 }
 
@@ -601,7 +700,7 @@ mod tests {
         );
         let state = State::<DefaultBalances>::new();
 
-        state.put_opts(&tx);
+        state.put_opt(&tx);
 
         assert_eq!(state.get_gdc_balance(lock), amount);
         let reference = TxOptRef::new(tx.id(), 0);

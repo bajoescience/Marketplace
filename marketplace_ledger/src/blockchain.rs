@@ -4,7 +4,7 @@ use marketplace_helpers::{
 };
 
 use marketplace_primitives::{
-    Verify, par_exec::{Contract, JobContract, Tx, TxContract, TxOpt, TxOptRef}, sync_final::{Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::Voter},
+    Verify, par_exec::{Contract}, sync_final::{Block, BlockBody, BlockHeader, Proposal, Validated, blockinfo::BlockInfo, voter::Voter},
 };
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 
@@ -252,38 +252,6 @@ impl<B: Balances> Blockchain<B> {
 
         Ok(())
     }
-
-    // Try to take input UTXO's for jobcontracts
-    pub fn get_workptr_utxos(
-        &self,
-        jobctr: &JobContract,
-    ) -> AgentResult<Vec<(TxOptRef, TxOpt)>> {
-        // Get goldcoin utxo list, which is the only currency that work can be done with
-        self.state().get_workptr_utxos(jobctr)
-    }
-
-    
-    /// Revert jobcontract utxos from lib.rs
-    /// Never use this in blockchain.rs which can easily
-    /// cause deadlock 
-    pub fn revert_jobctr_utxos(&self, utxos: Vec<(TxOptRef, TxOpt)>) {
-        let state = self.state();
-        state.revert_jobctr_utxos(utxos);
-    }
-
-    // Subtracts transaction inputs from the global state
-    // If inputs could not be found, a double spend error is assumed.
-    pub fn get_bill_utxos(&self, txctr: &TxContract) -> AgentResult<()> {
-        self.state().get_bill_utxos(txctr)
-    }
-
-    pub fn revert_txctr_utxos(
-        &self, 
-        tx_ref_opts: Vec<(&Tx, Vec<(TxOptRef, TxOpt)>)>, 
-        state: &MutexGuard<'_, State<B>>
-    ) {
-        state.revert_txctr_utxos(tx_ref_opts);
-    }
 }
 
 // Getter methods for database
@@ -450,7 +418,7 @@ impl<B: Balances> Blockchain<B> {
     /// beore this method should be executed.
     pub fn replace_chain(
         &self,
-        mut state: State<B>, 
+        state: State<B>, 
         new_chain: Vec<(Epoch, BlockInfo)>
     ) -> AgentResult<()> {
         // Ensure the previous epoch before the new chain exists
@@ -786,10 +754,10 @@ impl<B: Balances> Blockchain<B> {
                     };
 
                     // If error removing spent utxos, return Err
-                    let _ = self.get_workptr_utxos(jobctr)?;
+                    let _ = self.state().get_workptr_utxos(jobctr)?;
                 }
                 Contract::TX(txctr) => {
-                    let _ = self.get_bill_utxos(txctr)?;
+                    let _ = self.state().get_txctr_utxos(txctr)?;
                 }
                 _ => {}
             }
@@ -936,11 +904,8 @@ mod tests {
     use marketplace_helpers::objects::WorkSize;
     use marketplace_primitives::{
         par_exec::{
-            contract::voter::{Voter, VoterContract},
-            Bill, ExecuteTime, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr,
-            work::WorkPtrIpts,
-        },
-        sync_final::{
+            Bill, Bills, ExecuteTime, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkIpt, WorkPtr, contract::voter::{Voter, VoterContract}, work::WorkPtrIpts,
+        }, sync_final::{
             Proposal, Validated, voter::{Voter as SyncVoter, validator::ValidatedWR},
         },
     };
@@ -1330,11 +1295,12 @@ mod tests {
             TxIdentifier::COIN,
             ipt.clone(),
             opt.clone(),
-        )]);
+        )], TxIdentifier::COIN);
 
-        let key = owner.sign(&bill.id());
+        let mut txctr = TxContract::new();
+        txctr.add_bill(TxIdentifier::COIN, bill);
 
-        let mut txctr = TxContract::new(bill);
+        let key = owner.sign(&txctr.id());
 
         txctr.add_auth(owner.as_lock(), key);
 
@@ -2191,9 +2157,16 @@ mod tests {
             }
         }
 
+        let gas = WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap();
+
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [51; 32],
+        };
+
         let work = WorkPtr::new(
-            [51; 32],
-            WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: refs.to_vec(),
                 size: WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
@@ -2239,12 +2212,19 @@ mod tests {
             balances.put(refs[1], TxOpt::new(second_lock, amount));
         }
 
+        let gas = WorkSize::build(amount + amount).unwrap();
+
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [52; 32],
+        };
+
         let work = WorkPtr::new(
-            [52; 32],
-            WorkSize::build(amount + amount).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: refs.to_vec(),
-                size: WorkSize::build(amount + amount).unwrap(),
+                size: gas,
             },
             first_lock,
             *Block::genesis().header(),
@@ -2295,12 +2275,19 @@ mod tests {
             }
         }
 
+        let gas = WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap();
+
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [83; 32],
+        };
+
         let work = WorkPtr::new(
-            [83; 32],
-            WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: refs.to_vec(),
-                size: WorkSize::build(WU::try_from(15_000u128).unwrap()).unwrap(),
+                size: gas,
             },
             lock,
             *Block::genesis().header(),
@@ -2343,9 +2330,16 @@ mod tests {
             }
         }
 
+        let gas = WorkSize::build(WU::try_from(10_000u128).unwrap()).unwrap();
+
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [93; 32],
+        };
+
         let work = WorkPtr::new(
-            [93; 32],
-            WorkSize::build(WU::try_from(10_000u128).unwrap()).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: refs.to_vec(),
                 size: WorkSize::build(WU::try_from(10_000u128).unwrap()).unwrap(),

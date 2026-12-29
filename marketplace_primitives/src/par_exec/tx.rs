@@ -26,10 +26,16 @@ use chrono::{TimeZone, Utc};
 ///
 /// - `Token` represents any other currency with it's own identification `ID`
 /// being it's account hash
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Copy)]
 pub enum TxIdentifier {
     COIN,
     TOKEN(Option<ID>),
+}
+
+impl PartialEq for TxIdentifier {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
 }
 
 /// ## Transaction `Tx`
@@ -296,8 +302,8 @@ impl Tx {
 // Getter functions
 impl Tx {
     // Get Tokenid
-    pub fn tid(&self) -> &TxIdentifier {
-        &self.tid
+    pub fn tid(&self) -> TxIdentifier {
+        self.tid
     }
 
     // Get GTT tid

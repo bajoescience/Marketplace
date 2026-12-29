@@ -16,4 +16,4 @@ polkavm = "0.38.1"
 async-executor = "1.14.1"
 borsh = {version = "1.6.1", features = ["derive"]}
 futures-lite = "2.7.0"
-autonomi = "0.10.2"
+ant-core = "0.17.0"

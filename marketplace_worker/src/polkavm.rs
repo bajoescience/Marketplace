@@ -1,6 +1,5 @@
-use std::{format, fs, path::Path};
+use std::{format, fs};
 
-use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::objects::{IdHash, StdResult, WorkSize};
 use marketplace_primitives::par_exec::{ResultError, ResultInfo, WorkIpt, WorkPtr};
 use polkavm::{CallError, Config, Engine, GasMeteringKind, Linker, Module, ModuleConfig, ProgramBlob};
@@ -23,7 +22,7 @@ pub trait GuestFn {
     
 }
 
-pub async fn execute_guest(workptr: &WorkPtr, stall: Stall) -> StdResult<ResultInfo> {
+pub async fn execute_guest(workptr: &WorkPtr, stall_path: String) -> StdResult<ResultInfo> {
     // Get inputs
     let WorkIpt { 
         ipt,  
@@ -33,6 +32,9 @@ pub async fn execute_guest(workptr: &WorkPtr, stall: Stall) -> StdResult<ResultI
     let gas = Into::into(*gas);
 
     // Parse guest program
+    let stall_bytes = fs::read(&stall_path)?;
+    let stall = Stall::from_bytes(&stall_bytes)?;
+
     let blob = ProgramBlob::parse(stall.blob.into())?;
 
     let vm_config = Config::from_env()?;
@@ -43,7 +45,7 @@ pub async fn execute_guest(workptr: &WorkPtr, stall: Stall) -> StdResult<ResultI
 
     let module = Module::from_blob(&engine, &module_config, blob)?;
 
-    let mut linker = Linker::<()>::new();
+    let linker = Linker::<()>::new();
 
     // Instantiate the module
     let instance_pre = linker.instantiate_pre(&module)?;
@@ -58,7 +60,7 @@ pub async fn execute_guest(workptr: &WorkPtr, stall: Stall) -> StdResult<ResultI
         &mut (), 
         "allocate", 
         (ipt.len() as u32,)
-    ).map_err(|err| {
+    ).map_err(|_| {
         format!("Error Could not allocate memory for job inputs")
     })?;
 
@@ -98,4 +100,80 @@ pub async fn execute_guest(workptr: &WorkPtr, stall: Stall) -> StdResult<ResultI
         Ok(result), 
         WorkSize::from(gas - instace.gas())
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use marketplace_helpers::objects::{WU, WorkSize};
+    use marketplace_primitives::{
+        par_exec::{ExecuteTime, WorkIpt, work::WorkPtrIpts},
+        sync_final::Block,
+    };
+    use marketplace_wallet::Owner;
+
+    use crate::Stall;
+
+    use super::execute_guest;
+
+    fn test_workptr() -> marketplace_primitives::par_exec::WorkPtr {
+        let owner = Owner::new_sig();
+        let gas = WorkSize::build(WU::try_from(10_000).unwrap()).unwrap();
+
+        marketplace_primitives::par_exec::WorkPtr::new(
+            WorkIpt {
+                ipt: vec![1, 2, 3],
+                gas,
+                stall: [9; 32],
+            },
+            WorkPtrIpts {
+                utxos: Vec::new(),
+                size: gas,
+            },
+            owner.as_lock(),
+            *Block::genesis().header(),
+            ExecuteTime::NOW,
+        )
+    }
+
+    fn malformed_stall() -> Stall {
+        Stall {
+            blob: vec![0],
+            description: "invalid test program".into(),
+            gas: WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
+            version: "test".into(),
+        }
+    }
+
+    // Guest execution must reject malformed program bytes as an error, not panic.
+    #[tokio::test]
+    async fn malformed_program_is_reported_as_execution_error() {
+        let workptr = test_workptr();
+
+        assert!(execute_guest(&workptr, malformed_stall()).await.is_err());
+    }
+
+    // Concurrent malformed guest executions must each complete with an error without corrupting shared input.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_malformed_programs_fail_independently() {
+        let workptr = Arc::new(test_workptr());
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let workptr = Arc::clone(&workptr);
+                tokio::spawn(async move {
+                    execute_guest(&workptr, malformed_stall()).await.is_err()
+                })
+            })
+            .collect();
+
+        for task in tasks {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("guest execution task stalled")
+                    .expect("guest execution task panicked")
+            );
+        }
+    }
 }
