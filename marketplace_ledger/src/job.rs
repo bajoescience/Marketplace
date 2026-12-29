@@ -2,11 +2,11 @@ use dashmap::{
     DashMap,
     mapref::one::{Ref, RefMut},
 };
-use std::{collections::HashSet, format, sync::Mutex};
+use moka::{future::Cache, notification::RemovalCause};
+use std::{collections::HashSet, format, sync::{self, Arc, Mutex}, time::Duration};
 
 use marketplace_helpers::{
-    functions,
-    objects::{AgentResult, ID},
+    functions, objects::{AgentResult, ID, JOB_TIMEOUT},
 };
 use marketplace_primitives::par_exec::{Contract, JobContract, TxOpt, TxOptRef};
 /// # Jobs
@@ -17,17 +17,43 @@ pub struct Jobs {
     // Each job contract is referenced by it's work pointer id
     jobs: DashMap<ID, (JobContract, Vec<(TxOptRef, TxOpt)>)>,
 
+    // track jobs such that after a certain time, they expire
+    expiry_tracker: Cache<ID, ()>,
+
     // finalized jobs to be stored in mempool
     // pending block inclusion
     ready_jobs: Mutex<HashSet<ID>>,
 }
 
 impl Jobs {
-    pub fn new() -> Self {
-        Self {
-            jobs: DashMap::new(),
-            ready_jobs: Mutex::new(HashSet::new()),
-        }
+    pub fn new() -> Arc<Self> {
+        Arc::new_cyclic(|weak_self: &sync::Weak<Jobs>| {
+            // Clone the weak self for the listener
+            let jobs_weak = weak_self.clone();
+
+            let expiry_tracker: Cache<ID, ()> = Cache::builder()
+                .time_to_live(Duration::from_secs(JOB_TIMEOUT))
+                .eviction_listener(move |key, _val, cause| {
+                    if cause == RemovalCause::Expired {
+                        println!(
+                            "Job {:?} expired, removing Job from cache",
+                            functions::from_bytes(&key)
+                        );
+
+                        // Upgrade Weak -> Arc only while executing the callback
+                        if let Some(this) = jobs_weak.upgrade() {
+                            this.take_job(&key);
+                        }
+                    }
+                })
+                .build();
+
+            Self {
+                jobs: DashMap::new(),
+                ready_jobs: Mutex::new(HashSet::new()),
+                expiry_tracker
+            }
+        })
     }
 }
 
@@ -43,13 +69,8 @@ impl Jobs {
         for ctr_id in self.ready_jobs.lock().unwrap().drain() {
             // Collect job contracts and drop utxos given that
             // the job has been finalized
-            let (_, (jobctr, _)) = self
-                .jobs
-                .remove(&ctr_id)
+            let (jobctr, _) = self.take_job(&ctr_id)
                 .expect("Illegal: Jobcontract not found in jobs yet it exists as finalized");
-
-            // Ensure sum of ipts is the same as sum of opts
-            
 
             ctrs.push(Contract::JOB(jobctr))
         }
@@ -63,6 +84,8 @@ impl Jobs {
 
         // Remove the jobctr id if it was in the ready contract set
         self.ready_jobs.lock().unwrap().remove(id);
+
+        // Remove job from expiry if it still exists there
 
         Some((jobctr, utxos))
     }
@@ -109,10 +132,11 @@ impl Jobs {
     /// ready to be finalized.
     ///
     /// The same is not true for a `Job Contract`.
-    pub fn add_contract(&self, jobctr: JobContract, utxos: Vec<(TxOptRef, TxOpt)>) {
+    pub async fn add_contract(&self, jobctr: JobContract, utxos: Vec<(TxOptRef, TxOpt)>) {
         let id = jobctr.id();
 
         self.jobs.insert(id, (jobctr, utxos));
+        self.expiry_tracker.insert(id, ()).await;
     }
 
     pub fn handle_consensus(&self, id: ID) {
@@ -199,7 +223,7 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(matches!(pending[0], Contract::JOB(_)));
         assert!(jobs.get_job(&id).is_err());
-        assert!(jobs.get_pending_jobs().is_empty());
+        assert!(pending.is_empty());
         Ok(())
     }
 
@@ -268,8 +292,10 @@ mod tests {
         jobs.handle_consensus(id);
         jobs.handle_consensus(id);
 
-        assert_eq!(jobs.get_pending_jobs().len(), 1);
-        assert!(jobs.get_pending_jobs().is_empty());
+        let pending = jobs.get_pending_jobs();
+
+        assert_eq!(pending.len(), 1);
+        assert!(pending.is_empty());
     }
 
     // Marking an unknown ID ready should not panic when pending jobs are drained.

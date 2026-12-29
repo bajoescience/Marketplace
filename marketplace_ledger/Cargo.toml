@@ -16,3 +16,4 @@ redb = "4.3.0"
 dashmap = "6.2.1"
 tokio = { version = "1", features = ["full"] }
 parking_lot = "0.12.5"
+moka = { version = "0.12.16", features = ["future"]}

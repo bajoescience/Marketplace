@@ -61,7 +61,7 @@ pub struct Core<B: Balances + Send + Sync> {
     chain: Arc<RwLock<Blockchain<B>>>,
 
     // Cache of active jobs
-    jobs: Jobs,
+    jobs: Arc<Jobs>,
 
     // Mempool containing finalized contracts
     mempool: Mempool,
@@ -321,7 +321,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         }
 
         // Store job contract in jobs to be handled
-        self.jobs.add_contract(jobctr, utxos);
+        self.jobs.add_contract(jobctr, utxos).await;
 
         Ok(())
     }
@@ -1003,7 +1003,9 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
                     functions::from_bytes(&blockinfo.header().id())
                 );
 
-                chain.publish_blockinfo(blockinfo, &self.jobs).unwrap();
+                chain
+                    .publish_blockinfo(blockinfo, &self.jobs)
+                    .unwrap();
             }
 
             // Clear mempool to start handle_sync again

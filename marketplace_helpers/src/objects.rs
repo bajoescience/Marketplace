@@ -25,8 +25,11 @@ pub const VOTER_DURATION: Epoch = 30 * 1000;
 /// Expected whiteroom Size
 pub const CONTRACT_WHITEROOM_SIZE: usize = (3 * 8) + 1;
 
-// VDF constant
+/// VDF constant
 pub const VDF_CONSTANT: u128 = 100;
+
+/// time to job expiration in seconds
+pub const JOB_TIMEOUT: u64 = 24 * 60 * 60;
 
 // Define type of Work address
 pub type WorkAddr = ID;
