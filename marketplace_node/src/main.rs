@@ -1,14 +1,13 @@
-use std::{env, eprintln, fs, path::PathBuf, println, sync::Arc};
+use std::{eprintln, fs, path::{Path, PathBuf}, println, sync::Arc};
 
+use clap::Parser;
 use marketplace_core::Core;
 use marketplace_helpers::{
     objects::{CONTRACT_WHITEROOM_SIZE, StdResult},
 };
 use marketplace_ledger::{Blockchain, DefaultBalances};
+use marketplace_node::Args;
 use marketplace_p2p::{NetworkMessage, network::MarketplaceNetwork};
-use marketplace_primitives::{
-    sync_final::Block,
-};
 use marketplace_wallet::{Owner, Wallet};
 use marketplace_worker::DefaultWorker;
 use tokio::{runtime::Builder, sync::RwLock};
@@ -20,28 +19,23 @@ fn main() -> StdResult<()> {
         .build()?;
 
     runtime.block_on(async {
-        let mut args = env::args();
-
-        // Program name
-        args.next();
+        let bootstrap_nodes = vec![];
+        let args = Args::parse();
 
         // Host
         // First program input
-        let host: String = args.next().expect(
-            "\nUsage: Program_name --host --node_owner_keypair_file  --network_identity_keypair_file\n"
-        );
+        let host = args.host;
+
+        // Second program input
+        let is_bootstrap = args.is_bootstrap;
 
         // Marketplace Node Wallet
         // Second program input
-        let node_identity_path = args.next().unwrap_or(
-            String::from("keys/node_wallet_keypair.bin")
-        );
+        let node_identity_path = args.core_keypair_file;
 
         // Network identity
         // Third program input
-        let network_identity_path = args.next().unwrap_or(
-            String::from("keys/network_keypair.bin")
-        );
+        let network_identity_path = args.network_keypair_file;
 
         // Get marketplace network channels
         let (network_handle, mut core_inbound, network_channels) = 
@@ -50,18 +44,20 @@ fn main() -> StdResult<()> {
         // Create network
         let network = MarketplaceNetwork::new(
             &host, 
-            network_identity_path
+            network_identity_path,
+            is_bootstrap,
+            bootstrap_nodes
         )?;
-
-        println!("\n The Marketplace node is now live\n");
         
 
         // Start network task
-        let network_task =tokio::spawn(async move {
+        let network_task = tokio::spawn(async move {
             if let Err(e) = network.run(network_channels).await {
                 eprintln!("Network has stopped: {}\n", e)
             }
         });
+
+        println!("\n The Marketplace node is now live\n");
 
         // Node identity used to vote on blocks and work
         let owner = Owner::SIG(
@@ -72,22 +68,19 @@ fn main() -> StdResult<()> {
         let (worker_handle, mut result_inbound, worker_channel) = 
             marketplace_worker::channel::channels(512);
 
-        let worker = DefaultWorker::new(owner.clone(), CONTRACT_WHITEROOM_SIZE).await?;
+        let worker = DefaultWorker::new(owner.clone(), 2).await?;
 
         // Run Marketplace Worker
         let worker_task = tokio::spawn(async move {
             worker.run(worker_channel).await
         });
 
-        // Test
-        let genesis_block = Block::test_genesis(&owner);
-
         // Blockchain
-        let path = test_db("main");
-        let chain = Arc::new(RwLock::new(Blockchain::<DefaultBalances>::test(
-            &path, 
-            genesis_block.clone()
-        ).unwrap()));
+
+        let path = db()?;
+        let chain = Arc::new(RwLock::new(Blockchain::<DefaultBalances>::init(
+            &path,
+        )?));
 
         let core = Core::new(
             Arc::clone(&chain), 
@@ -152,4 +145,13 @@ fn test_db(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_file(&path);
     path
+}
+
+fn db() -> StdResult<PathBuf> {
+    let dir = Path::new("ledger");
+
+    // Create ledger folder if it does not exist
+    fs::create_dir_all(dir)?;
+
+    Ok(dir.join("blockchain.db"))
 }

@@ -2,6 +2,7 @@
 name = "marketplace_node"
 version = "0.1.0"
 edition = "2024"
+default-run = "marketplace_node"
 
 [dependencies]
 marketplace_helpers = { path = "../marketplace_helpers", version = "0.1.0" }
@@ -13,3 +14,4 @@ marketplace_worker = { path = "../marketplace_worker", version = "0.1.0" }
 marketplace_core = { path = "../marketplace_core", version = "0.1.0"}
 tokio = { version = "1", features = ["full"] }
 ant-core = "0.17.0"
+clap = { version = "4.6.10", features = ["derive"] }

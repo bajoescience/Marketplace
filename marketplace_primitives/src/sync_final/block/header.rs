@@ -22,6 +22,9 @@ pub struct BlockHeader {
 
     // VRF threshold
     vrf_t: VRF_T,
+
+    // Timestamp
+    timestamp: u64,
 }
 
 // Associated functions
@@ -38,6 +41,8 @@ impl BlockHeader {
             // Max 255 bit number which means a
             // whiteroom selection probability of 1
             vrf_t: [255; 32],
+
+            timestamp: functions::genesis_timestamp(),
         }
     }
 
@@ -53,6 +58,7 @@ impl BlockHeader {
             // Calculate new VRF threshold
             // as described in whitepaper.
             vrf_t: functions::get_vrf(body.wr_avg(), prev_header.vrf_t()),
+            timestamp: functions::timestamp()
         }
     }
 }

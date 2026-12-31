@@ -1,5 +1,6 @@
 use std::todo;
 
+use chrono::{TimeZone, Utc};
 use sha3::{Digest, Sha3_256};
 use time::OffsetDateTime;
 
@@ -130,7 +131,7 @@ pub fn from_bytes(id: &ID) -> String {
 
 // Founder's pub key hash
 pub fn founders() -> ID {
-    to_bytes("9eec6b485942aeb14e7a7955e1b31e061c26f46cbf5398263e0c3d43235017d5").unwrap()
+    to_bytes("f73d9772f8f574f0dcd6fc8537a7dbf9933681a98fd81033ba474dd3ca34d8b3").unwrap()
 }
 
 // Get job fee amount from goldcoin amount
@@ -182,8 +183,15 @@ pub fn validate_address_and_checksum(addr: Vec<u8>) -> ID {
     todo!()
 }
 
+/// Get current time
 pub fn timestamp() -> u64 {
     OffsetDateTime::now_utc().unix_timestamp() as u64
+}
+
+/// This timestamp is a constant
+pub fn genesis_timestamp() -> u64 {
+    let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    dt.timestamp() as u64
 }
 
 /// Probability of voters chosen

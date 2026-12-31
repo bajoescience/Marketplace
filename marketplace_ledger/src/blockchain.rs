@@ -310,6 +310,9 @@ impl<B: Balances> Blockchain<B> {
                 // Add genesis data to index
                 indexes.insert(0, genesis.header().serialize().as_slice())?;
             } else {
+                // Read blocks from blockchain file
+                println!("Reading from blockchain file...\n");
+
                 metadata.insert("genesis", genesis.serialize().as_slice())?;
 
                 let mut prev_header = *genesis.header();
@@ -785,7 +788,8 @@ impl<B: Balances> Blockchain<B> {
 
         if subusers < 1 {
             return Err(format!(
-                "Err Proposal Validation: Proposer subusers is less than 1"
+                "Err Proposal Validation: Proposer {} subuser count is less than 1 \n",
+                functions::from_bytes(&proposal.id())
             ))
         }
 
@@ -808,7 +812,8 @@ impl<B: Balances> Blockchain<B> {
 
         if validator_subusers < 1 {
             return Err(format!(
-                "Err Validator Validation: Proposer subusers is less than 1"
+                "Err Proposal Validation: Validator {} subuser count is less than 1 \n",
+                functions::from_bytes(&voter.id())
             ))
         }
 

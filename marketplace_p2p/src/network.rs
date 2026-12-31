@@ -7,11 +7,6 @@ use tokio::sync::oneshot;
 
 use crate::{NetworkMessage, behaviour::{MarketplaceBehaviour, MarketplaceBehaviourEvent}, channel::NetworkChannels, codec::BorshCodec, message::{NetworkCommand, NetworkRequest, NetworkResponse, ProtocolMessage}};
 
-// Define bootsraped nodes
-const BOOTSTRAP_NODES: [&str; 1] = [
-    "/ip4/127.0.0.1/tcp/9999/p2p/12D3KooWSWJuCjjicuopEsfbcg5cGC7FWQ9BPkUToNHU9oFnr7Pg"
-];
-
 fn load_or_create_identity(path: impl AsRef<Path>) -> StdResult<Keypair> {
     let path = path.as_ref();
 
@@ -147,7 +142,12 @@ pub struct MarketplaceNetwork {
 }
 
 impl MarketplaceNetwork {
-    pub fn new(host: &str, keypair_file_path: impl AsRef<Path>) -> StdResult<Self> {
+    pub fn new(
+        host: &str, 
+        keypair_file_path: impl AsRef<Path>, 
+        is_bootstrap: bool,
+        bootstrap_nodes: Vec<String>,
+    ) -> StdResult<Self> {
         let mut swarm = build_swarm(host, keypair_file_path)?;
 
         // Susbcribe to global topic to listen to messages
@@ -162,9 +162,12 @@ impl MarketplaceNetwork {
             pending_requests: HashMap::new(),
         };
 
-        // Add Bootstrap peer
-        for addr in BOOTSTRAP_NODES {
-            network.add_bootstrap_peer(addr)?;
+        // Add Bootstrap peers to peers only if 
+        // we are not already a bootstrap peer
+        if !is_bootstrap {
+            for addr in &bootstrap_nodes {
+                network.add_peer(addr)?;
+            }
         }
 
         Ok(network)
@@ -194,7 +197,7 @@ impl MarketplaceNetwork {
 
 impl MarketplaceNetwork {
     // Connect to a peer
-    pub fn add_bootstrap_peer(&mut self, address: &str) -> StdResult<()> {
+    pub fn add_peer(&mut self, address: &str) -> StdResult<()> {
         let address: Multiaddr = address.parse()?;
 
         // Get bootstrap peerID
@@ -206,7 +209,7 @@ impl MarketplaceNetwork {
         })
         .ok_or("Peer address must include /p2p/<peer-id>")?;
 
-        // Only connect to peer if this node is not a bootstrap node
+        // Do not connect to ourselves
         if peer == *self.swarm.local_peer_id() {
             return Ok(());
         }
@@ -219,8 +222,16 @@ impl MarketplaceNetwork {
 
         println!("Added Bootstrap peer to DHT: {result:?}\n");
 
-        // Establish  connection
+        // Establish connection
         self.swarm.dial(address)?;
+
+        match self.swarm
+            .behaviour_mut()
+            .kad
+            .bootstrap() {
+                Ok(_) => println!("Kademlia bootstrap initiated"),
+                Err(e) => eprintln!("Kademlia bootstrap failed: {e}")
+            }
 
         Ok(())
     }
@@ -371,7 +382,7 @@ impl MarketplaceNetwork {
                             println!("Identified peer: {peer_id}\n");
 
                             for addr in info.listen_addrs {
-                                println!("Peer {peer_id} listens on {addr}");
+                                println!("Peer {peer_id} listens on {addr}\n");
 
                                 let result = self.swarm
                                     .behaviour_mut()
@@ -407,7 +418,7 @@ impl MarketplaceNetwork {
                         SwarmEvent::ConnectionClosed {
                             peer_id, ..
                         } => {
-                            println!("Disconnected from {peer_id}");
+                            println!("Disconnected from {peer_id}\n");
                         }
 
                         _ => {}
@@ -440,7 +451,7 @@ impl MarketplaceNetwork {
                     .publish(global_topic(), bytes.clone()) {
                         Ok(_) => {},
                         Err(gossipsub::PublishError::NoPeersSubscribedToTopic) => {
-                            eprintln!("No peers subscribed to global results topic");
+                            eprintln!("No peers subscribed to global results topic\n");
                         },
                         Err(e) => return Err(e.into())
                     };
@@ -454,7 +465,7 @@ impl MarketplaceNetwork {
                     ) {
                         Ok(_) => {},
                         Err(gossipsub::PublishError::NoPeersSubscribedToTopic) => {
-                            eprintln!("No peers subscribed to global results topic");
+                            eprintln!("No peers subscribed to global results topic\n");
                         },
                         Err(e) => return Err(e.into())
                     };
@@ -502,10 +513,10 @@ impl MarketplaceNetwork {
                             res
                         );
                     if let Err(_) = result {
-                        eprintln!("Error: Response channel has closed")
+                        eprintln!("Error: Response channel has closed\n")
                     }
                 } else {
-                    eprintln!("No pending response channel for request");
+                    eprintln!("No pending response channel for request\n");
                 }
             }
         }

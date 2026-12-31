@@ -106,6 +106,13 @@ impl Owner {
         }
     }
 
+    /// Return the owner's public key hash
+    pub fn hash(&self) -> ID {
+        match self {
+            Owner::SIG(wallet) => wallet.hash()
+        }
+    }
+
     /// Return owner's wallet
     pub fn wallet(&self) -> &Wallet {
         match self {

@@ -233,15 +233,12 @@ impl Tx {
             ),
         ];
 
-        // This timestamp is a constant
-        let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
-
         Self {
             ver: 0,
             tid: TxIdentifier::COIN,
             ipts: vec![],
             opts,
-            timestamp: dt.timestamp() as u64,
+            timestamp: functions::genesis_timestamp(),
         }
     }
 
@@ -256,21 +253,18 @@ impl Tx {
             TxOpt::new(owner.as_lock(), amount)  
         ];
 
-        // This timestamp is a constant
-        let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
-
         Self {
             ver: 0,
             tid: TxIdentifier::COIN,
             ipts: vec![],
             opts,
-            timestamp: dt.timestamp() as u64,
+            timestamp: functions::genesis_timestamp(),
         }
     }
 
     // GTT token
     pub fn gtt() -> Self {
-        // TODO: Belongs to founder
+        // Initiated by founder
         let opts = vec![TxOpt::new(
             Lock::SIG(functions::founders()),
             WU::try_from(10u128.pow(20)).unwrap(),
