@@ -176,13 +176,9 @@ impl Block {
 impl Block {
     /// Validate the block uses the same previous header
     pub fn validate(&self, prev_header: &BlockHeader) -> AgentResult<()> {
-        // This should be the block header if the previous header is the input of
-        // the function.
-        let blk_hdr = BlockHeader::new(prev_header, &self.body);
-
         // Compare headers
-        if self.id() != blk_hdr.id() {
-            return Err(format!("Error: Block header does not match expected"));
+        if self.header().prev() != prev_header.id() {
+            return Err(format!("Block Validation Error: Block header does not match expected"));
         }
 
         Ok(())

@@ -718,7 +718,7 @@ impl<B: Balances> Blockchain<B> {
     /// Validate block, and ensure every contract is valid, and can be gotten from state
     pub fn validate_block(&self, block: &Block, jobs: &Jobs) -> AgentResult<()> {
         if self.len() != block.index() {
-            return Err(format!("Error: Block index is not the next in chain"));
+            return Err(format!("Block Validation Error: Block index is not the next in chain"));
         }
 
         for ctr in block.iter() {
@@ -751,7 +751,7 @@ impl<B: Balances> Blockchain<B> {
                     // block referenced by workptr should exist
                     if !self.is_block(&jobctr.blk_hdr()).unwrap() {
                         return Err(format!(
-                            "Error: Block {} does not exist in Blockchain",
+                            "Block Validation Error: Block {} does not exist in Blockchain",
                             functions::from_bytes(&jobctr.blk_hdr().id())
                         ));
                     };
