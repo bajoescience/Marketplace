@@ -25,8 +25,11 @@ pub const VOTER_DURATION: Epoch = 30 * 1000;
 /// Expected whiteroom Size
 pub const CONTRACT_WHITEROOM_SIZE: usize = (3 * 8) + 1;
 
-// VDF constant
+/// VDF constant
 pub const VDF_CONSTANT: u128 = 100;
+
+/// time to job expiration in seconds
+pub const JOB_TIMEOUT: u64 = 24 * 60 * 60;
 
 // Define type of Work address
 pub type WorkAddr = ID;
@@ -277,6 +280,20 @@ impl WorkSize {
 impl PartialEq for WorkSize {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
+    }
+}
+
+impl Into<i64> for WorkSize {
+    fn into(self) -> i64 {
+        // the max worksize is not greater than 
+        // the max i64 anyway.
+        self.into().inner() as i64
+    }
+}
+
+impl From<i64> for WorkSize {
+    fn from(value: i64) -> Self {
+        Self(WU(value as u128))
     }
 }
 

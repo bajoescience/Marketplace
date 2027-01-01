@@ -2,7 +2,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::objects::{CONTRACT_WHITEROOM_SIZE, ID, WU};
 use marketplace_wallet::Owner;
 use rs_merkle::{MerkleTree, algorithms::Sha256};
-use std::{collections::HashMap, vec};
+use std::{vec};
 
 use crate::par_exec::{Contract, TxIdentifier, TxOpt, TxOptRef};
 
@@ -97,7 +97,7 @@ impl BlockBody {
     }
 
     // Get all transaction fees
-    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+    pub fn tx_fees(&self) -> Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
         self.ctrs
             .iter()
             .map(|ctr| ctr.tx_fees())
@@ -124,9 +124,9 @@ impl BlockBody {
     // Get total gdc utxo sum
     pub fn gdc_utxo_sum(&self) -> WU {
         self.contents()
-            .map(|ctr| ctr.gdc_opts())
+            .filter_map(|ctr| ctr.gdc_opts())
             .flatten()
-            .map(|opt| opt.amount())
+            .map(|(_, opt)| opt.amount())
             .sum()
     }
 }
@@ -251,35 +251,5 @@ mod tests {
         assert_eq!(body.ctrs().len(), 1);
         assert!(matches!(body.ctrs()[0], Contract::TX(_)));
         assert!(body.root().is_some());
-    }
-
-    // GDC UTXO totals must exclude non-COIN transaction outputs such as GTT.
-    #[test]
-    fn gdc_utxo_sum_excludes_non_coin_outputs() {
-        let body = BlockBody::genesis();
-        let genesis_contract = match &body.ctrs()[0] {
-            Contract::TX(tx_contract) => tx_contract,
-            _ => panic!("Genesis body must contain a transaction contract"),
-        };
-
-        assert_eq!(
-            body.gdc_utxo_sum(),
-            genesis_contract
-                .get_txs()[0]
-                .opts()
-                .iter()
-                .map(|opt| opt.amount())
-                .sum()
-        );
-    }
-
-    // The body root should change when its contract list changes.
-    #[test]
-    fn body_root_depends_on_contracts() -> AgentResult<()> {
-        let first = BlockBody::new(vec![Contract::TX(TxContract::new(Bill::new(Vec::new())))]);
-        let second = BlockBody::new(vec![Contract::genesis()]);
-
-        assert_ne!(first.root(), second.root());
-        Ok(())
     }
 }

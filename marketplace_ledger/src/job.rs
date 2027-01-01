@@ -2,11 +2,11 @@ use dashmap::{
     DashMap,
     mapref::one::{Ref, RefMut},
 };
-use std::{collections::HashSet, format, sync::Mutex};
+use moka::{future::Cache, notification::RemovalCause};
+use std::{collections::HashSet, format, sync::{self, Arc, Mutex}, time::Duration};
 
 use marketplace_helpers::{
-    functions,
-    objects::{AgentResult, ID},
+    functions, objects::{AgentResult, ID, JOB_TIMEOUT},
 };
 use marketplace_primitives::par_exec::{Contract, JobContract, TxOpt, TxOptRef};
 /// # Jobs
@@ -17,17 +17,43 @@ pub struct Jobs {
     // Each job contract is referenced by it's work pointer id
     jobs: DashMap<ID, (JobContract, Vec<(TxOptRef, TxOpt)>)>,
 
+    // track jobs such that after a certain time, they expire
+    expiry_tracker: Cache<ID, ()>,
+
     // finalized jobs to be stored in mempool
     // pending block inclusion
     ready_jobs: Mutex<HashSet<ID>>,
 }
 
 impl Jobs {
-    pub fn new() -> Self {
-        Self {
-            jobs: DashMap::new(),
-            ready_jobs: Mutex::new(HashSet::new()),
-        }
+    pub fn new() -> Arc<Self> {
+        Arc::new_cyclic(|weak_self: &sync::Weak<Jobs>| {
+            // Clone the weak self for the listener
+            let jobs_weak = weak_self.clone();
+
+            let expiry_tracker: Cache<ID, ()> = Cache::builder()
+                .time_to_live(Duration::from_secs(JOB_TIMEOUT))
+                .eviction_listener(move |key, _val, cause| {
+                    if cause == RemovalCause::Expired {
+                        println!(
+                            "Job {:?} expired, removing Job from cache",
+                            functions::from_bytes(&key)
+                        );
+
+                        // Upgrade Weak -> Arc only while executing the callback
+                        if let Some(this) = jobs_weak.upgrade() {
+                            this.take_job(&key);
+                        }
+                    }
+                })
+                .build();
+
+            Self {
+                jobs: DashMap::new(),
+                ready_jobs: Mutex::new(HashSet::new()),
+                expiry_tracker
+            }
+        })
     }
 }
 
@@ -35,26 +61,24 @@ impl Jobs {
 impl Jobs {
     /// Get the `JobContracts` that are ready to be finalized
     /// and added to a new `Block`
-    pub fn get_pending_jobs(&self) -> Vec<Contract> {
-        let mut ctrs = Vec::new();
-
+    pub fn take_pending_jobs(&self) -> Vec<Contract> {
         // Get jobscontract from Hashmap
         // using it's id in ready_jobs list
-        for ctr_id in self.ready_jobs.lock().unwrap().drain() {
-            // Collect job contracts and drop utxos given that
-            // the job has been finalized
-            let (_, (jobctr, _)) = self
-                .jobs
-                .remove(&ctr_id)
-                .expect("Illegal: Jobcontract not found in jobs yet it exists as finalized");
+        let ready_jobs: Vec<ID> = {
+            let mut ready_jobs = self.ready_jobs.lock().unwrap();
+            ready_jobs.drain().collect()
+        };
 
-            // Ensure sum of ipts is the same as sum of opts
-            
-
-            ctrs.push(Contract::JOB(jobctr))
-        }
-
-        ctrs
+        // Collect job contracts and drop utxos given that
+        // the job has been finalized
+        ready_jobs
+            .into_iter()
+            .map(|ctr_id| {
+                let (jobctr, _) = self.take_job(&ctr_id)
+                    .expect("Illegal: Jobcontract not found in jobs yet it exists as finalized");
+                Contract::JOB(jobctr)
+            })
+            .collect()
     }
 
     /// Take ownership of a `Job` from the `Jobs`
@@ -63,6 +87,8 @@ impl Jobs {
 
         // Remove the jobctr id if it was in the ready contract set
         self.ready_jobs.lock().unwrap().remove(id);
+
+        // Remove job from expiry if it still exists there
 
         Some((jobctr, utxos))
     }
@@ -109,10 +135,11 @@ impl Jobs {
     /// ready to be finalized.
     ///
     /// The same is not true for a `Job Contract`.
-    pub fn add_contract(&self, jobctr: JobContract, utxos: Vec<(TxOptRef, TxOpt)>) {
+    pub async fn add_contract(&self, jobctr: JobContract, utxos: Vec<(TxOptRef, TxOpt)>) {
         let id = jobctr.id();
 
         self.jobs.insert(id, (jobctr, utxos));
+        self.expiry_tracker.insert(id, ()).await;
     }
 
     pub fn handle_consensus(&self, id: ID) {
@@ -131,9 +158,8 @@ mod tests {
     use marketplace_helpers::objects::{AgentResult, WU, WorkSize};
     use marketplace_primitives::{
         par_exec::{
-            work::WorkPtrIpts, Contract, TxOpt, TxOptRef, ExecuteTime, JobContract, WorkPtr,
-        },
-        sync_final::{Block, BlockHeader},
+            Contract, ExecuteTime, JobContract, TxOpt, TxOptRef, WorkIpt, WorkPtr, work::WorkPtrIpts,
+        }, sync_final::{Block},
     };
     use marketplace_wallet::Owner;
 
@@ -141,12 +167,18 @@ mod tests {
 
     fn job_contract(owner: &Owner, address: u8) -> JobContract {
         let header = *Block::genesis().header();
+        let gas = WorkSize::build(WU::try_from(10_000).unwrap()).unwrap();
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [address; 32]
+        };
+
         let work = WorkPtr::new(
-            [address; 32],
-            WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: vec![TxOptRef::new([255; 32], 0)],
-                size: WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
+                size: gas,
             },
             owner.as_wr_lock(),
             header,
@@ -154,6 +186,17 @@ mod tests {
         );
 
         JobContract::new(work)
+    }
+
+    fn add_contract(
+        jobs: &Jobs,
+        job: JobContract,
+        utxos: Vec<(TxOptRef, TxOpt)>,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("failed to create test Tokio runtime");
+        runtime.block_on(jobs.add_contract(job, utxos));
     }
 
     // Jobs should return an error when the requested work pointer is absent.
@@ -172,7 +215,7 @@ mod tests {
         let id = job.id();
         let jobs = Jobs::new();
 
-        jobs.add_contract(job, Vec::new());
+        add_contract(&jobs, job, Vec::new());
 
         assert_eq!(jobs.get_job(&id)?.value().0.id(), id);
         assert_eq!(jobs.get_mut_job(&id)?.value().0.id(), id);
@@ -187,14 +230,14 @@ mod tests {
         let id = job.id();
         let jobs = Jobs::new();
 
-        jobs.add_contract(job, Vec::new());
+        add_contract(&jobs, job, Vec::new());
         jobs.handle_consensus(id);
 
-        let pending = jobs.get_pending_jobs();
+        let pending = jobs.take_pending_jobs();
         assert_eq!(pending.len(), 1);
         assert!(matches!(pending[0], Contract::JOB(_)));
         assert!(jobs.get_job(&id).is_err());
-        assert!(jobs.get_pending_jobs().is_empty());
+        assert!(jobs.take_pending_jobs().is_empty());
         Ok(())
     }
 
@@ -206,11 +249,11 @@ mod tests {
         let id = job.id();
         let jobs = Jobs::new();
 
-        jobs.add_contract(job, Vec::new());
+        add_contract(&jobs, job, Vec::new());
         jobs.handle_consensus(id);
 
         assert!(jobs.take_job(&id).is_some());
-        assert!(jobs.get_pending_jobs().is_empty());
+        assert!(jobs.take_pending_jobs().is_empty());
     }
 
     // Taking a non-ready job should remove it and preserve its associated UTXOs.
@@ -224,7 +267,7 @@ mod tests {
         let output = TxOpt::new(owner.as_lock(), WU::try_from(20_000).unwrap());
         let utxos = vec![(reference, output)];
 
-        jobs.add_contract(job, utxos.clone());
+        add_contract(&jobs, job, utxos.clone());
 
         let (_, taken_utxos) = jobs.take_job(&id).expect("job should exist");
         assert_eq!(taken_utxos, utxos);
@@ -243,8 +286,8 @@ mod tests {
         let replacement_output = TxOpt::new(owner.as_lock(), WU::try_from(20_000).unwrap());
         let reference = TxOptRef::new([13; 32], 0);
 
-        jobs.add_contract(first, vec![(reference, first_output)]);
-        jobs.add_contract(replacement, vec![(reference, replacement_output)]);
+        add_contract(&jobs, first, vec![(reference, first_output)]);
+        add_contract(&jobs, replacement, vec![(reference, replacement_output)]);
 
         assert_eq!(jobs.get_job(&id).unwrap().value().0.id(), id);
         let (_, utxos) = jobs.take_job(&id).expect("replacement job should exist");
@@ -259,12 +302,14 @@ mod tests {
         let id = job.id();
         let jobs = Jobs::new();
 
-        jobs.add_contract(job, Vec::new());
+        add_contract(&jobs, job, Vec::new());
         jobs.handle_consensus(id);
         jobs.handle_consensus(id);
 
-        assert_eq!(jobs.get_pending_jobs().len(), 1);
-        assert!(jobs.get_pending_jobs().is_empty());
+        let pending = jobs.take_pending_jobs();
+
+        assert_eq!(pending.len(), 1);
+        assert!(jobs.take_pending_jobs().is_empty());
     }
 
     // Marking an unknown ID ready should not panic when pending jobs are drained.
@@ -274,7 +319,7 @@ mod tests {
         let jobs = Jobs::new();
         jobs.handle_consensus([77; 32]);
 
-        assert!(jobs.get_pending_jobs().is_empty());
+        assert!(jobs.take_pending_jobs().is_empty());
     }
 
     // Mutable job access should expose exactly the live entry and release after dropping.
@@ -285,7 +330,7 @@ mod tests {
         let id = job.id();
         let jobs = Jobs::new();
 
-        jobs.add_contract(job, Vec::new());
+        add_contract(&jobs, job, Vec::new());
         {
             let live = jobs.get_mut_job(&id)?;
             assert_eq!(live.value().0.id(), id);
@@ -318,7 +363,7 @@ mod tests {
                     let job = job_contract(&owner, address);
                     let id = job.id();
 
-                    jobs.add_contract(job, Vec::new());
+                    add_contract(&jobs, job, Vec::new());
                     let _ = jobs.get_job(&id);
                     let _ = jobs.get_mut_job(&id);
                     let _ = jobs.take_job(&id);
@@ -339,6 +384,6 @@ mod tests {
             handle.join().expect("concurrent Jobs worker panicked");
         }
 
-        assert!(jobs.get_pending_jobs().is_empty());
+        assert!(jobs.take_pending_jobs().is_empty());
     }
 }

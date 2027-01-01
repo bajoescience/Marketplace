@@ -5,13 +5,13 @@ use std::{
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use marketplace_helpers::{
-    functions::{self, vdf_difficulty},
+    functions::{self},
     objects::{AgentResult, CONTRACT_WHITEROOM_SIZE, ID, IdHash, WU, WorkSize},
 };
 use marketplace_wallet::{Key, Lock, crypto::Crypto};
 
 use crate::{
-    Verify, par_exec::{ResultPtr, Tx, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr}, sync_final::BlockHeader,
+    Verify, par_exec::{Bill, Bills, ResultPtr, Tx, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkPtr}, sync_final::BlockHeader,
 };
 
 /// Maximum whiteroom Size
@@ -104,6 +104,17 @@ impl JobContract {
         Tx::from_contract(0, self)
     }
 
+    pub fn bill(&self) -> Bill {
+        Bill::new(vec![self.get_tx()], TxIdentifier::COIN)
+    }
+
+    /// Jobcontract bills
+    pub fn bills(&self) -> Bills {
+        let mut  bills = Bills::new();
+        bills.add_bill(TxIdentifier::COIN, self.bill());
+        bills
+    }
+
     // Get first result pointer
     pub fn first_result(&self) -> Option<&ResultPtr> {
         self.output.members().next()
@@ -140,6 +151,13 @@ impl JobContract {
         lock.unlock(key, &self.id())
     }
 
+    pub fn vdf_diff(&self) -> u64 {
+        functions::vdf_difficulty(
+            self.work().work_size().into(), 
+            self.blk_hdr().vrf_t()
+        )
+    }
+
     // Contract utxos
     pub fn utxos(&self) -> Vec<TxOpt> {
         self
@@ -151,22 +169,19 @@ impl JobContract {
     }
 
     // Get tx fees
-    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
-        let mut fees = HashMap::new();
-        let mut utxos = Vec::new();
+    pub fn tx_fees(&self) -> Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+        let mut fees = Vec::new();
 
         let tx = self.get_tx();
 
         for (i, opt) in tx.opts().iter().enumerate() {
             if let Lock::FEES = opt.lock() {
                 let ipt = TxOptRef::new(tx.id(), i);
-                utxos.push((ipt, opt.clone()));
+                fees.push((ipt, opt.clone()));
             }
         }
 
-        fees.insert(tx.tid().id(), (tx.tid().clone(), utxos));
-
-        fees
+        vec![(tx.tid(), fees)]
     }
 }
 
@@ -234,13 +249,14 @@ impl JobContract {
         }
 
         // Verify result WRProof
-        let seed = functions::wr_seed(&workptr.id(), result.wr_proof().pk_bytes());
+        let seed = functions::wr_seed(
+            &workptr.id(), result.wr_proof().pk_bytes());
 
         // Get difficulty using VRF_T and total work size
         // according to the Whitepaper (Page 4)
 
-        // TODO: This is to be chnaged depending on the job size
-        let diff = vdf_difficulty(self.work().work_size().into(), self.blk_hdr().vrf_t());
+        // VDF diff depending on the job size
+        let diff = self.vdf_diff();
 
         let vrf_result = Crypto::wr_prove(result.wr_proof(), &seed, diff)?;
 
@@ -328,8 +344,11 @@ pub mod tests {
         };
 
         WorkPtr::new(
-            dum_bytes(),
-            work_pay().1,
+            crate::par_exec::WorkIpt { 
+                ipt: dum_bytes().to_vec(), 
+                stall: dum_bytes(), 
+                gas: work_pay().1,
+            },
             ipts,
             owner.as_wr_lock(),
             blk_hdr,
@@ -344,13 +363,12 @@ pub mod tests {
             .attempt_wr(&wr_seed(&work_id, &wr_owner.pk()), vdf_diff)
             .unwrap();
 
-        let result = ResultInfo::new(dum_bytes(), work_pay().1);
+        let result = ResultInfo::new(Ok(dum_bytes().to_vec()), work_pay().1);
 
         ResultPtr::new(
             work_id,
             result,
             wr_proof,
-            dum_bytes(),
             wr_owner.as_wr_lock(),
         )
     }

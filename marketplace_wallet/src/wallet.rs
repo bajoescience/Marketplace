@@ -1,14 +1,11 @@
 use std::{
-    error::Error,
-    format,
-    fs::File,
-    io::{Read, Write},
+    error::Error, format, fs::File, io::{Read, Write}, path::Path,
 };
 
-use marketplace_helpers::objects::AgentResult;
+use marketplace_helpers::objects::{AgentResult, StdResult};
 use rand::rngs::OsRng;
 
-use schnorrkel::{KEYPAIR_LENGTH, Keypair, SecretKey};
+use schnorrkel::{KEYPAIR_LENGTH, Keypair, SecretKey, derive::{ChainCode, Derivation}};
 
 use crate::{
     helpers::{
@@ -39,28 +36,43 @@ impl Wallet {
     /// named `keypair.bin`
     ///
     /// **NOTE: Never Expose Your keypair File That Contains Your Private Key.**
-    pub fn new_keypair_file() -> Result<(), Box<dyn Error>> {
+    pub fn new_keypair_file(path: impl AsRef<Path>) -> StdResult<Self> {
         let wallet = Wallet::new();
 
         // Serialize to raw bytes (secret key + public key)
-        let bytes: [u8; KEYPAIR_LENGTH] = wallet.keypair().to_bytes();
+        let mut bytes = wallet.keypair().to_bytes().to_vec();
 
-        let mut file = File::create("keypair.bin")?;
+        let mut file = File::create(path)?;
         file.write_all(&bytes)?;
 
-        Ok(())
+        bytes.clear();
+
+        Ok(wallet)
     }
 
     /// Build wallet from keypair file
-    pub fn keypair_from_file(path: &str) -> Result<Self, Box<dyn Error>> {
+    pub fn keypair_from_file(path: impl AsRef<Path>) -> StdResult<Self> {
         let mut file = File::open(path)?;
         let mut bytes = Vec::new();
 
         file.read_to_end(&mut bytes)?;
 
         // Get keypair
-        let keypair = Keypair::from_bytes(&bytes).expect("Error converting bytes");
+        let keypair = Keypair::from_bytes(&bytes).map_err(|err| err.to_string())?;
+        bytes.clear();
+
         Ok(Self { key: keypair })
+    }
+
+    /// Load or Create a new wallet using a file path
+    pub fn load_or_create_wallet(path: impl AsRef<Path>) -> StdResult<Self> {
+        let path = path.as_ref();
+
+        if path.exists() {
+            Self::keypair_from_file(path)
+        } else {
+            Self::new_keypair_file(path)
+        }
     }
 
     /// Create a new wallet with an existing private key
@@ -80,6 +92,20 @@ impl Wallet {
     /// Get secret key
     pub fn secret(&self) -> &SecretKey {
         &self.key.secret
+    }
+
+    /// Generate child public key using root keypair
+    pub fn child_keypair(&self, seed: &[u8]) -> Self {
+        let root_kp = self.keypair();
+
+        let (child_secret, _) = root_kp
+            .secret
+            .hard_derive_mini_secret_key(None, seed);
+
+        let child_kp = child_secret.expand_to_keypair(schnorrkel::ExpansionMode::Uniform);
+
+        Wallet { key: child_kp }
+
     }
 
     /// Sign a message

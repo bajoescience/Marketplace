@@ -24,7 +24,8 @@ libp2p = { version = "0.57.1", features = [
     "ping",
     "macros",
     "request-response",
-    "ed25519"
+    "ed25519",
+    "autonat"
 ]}
 
 tokio = { version = "1", features = ["full"] }

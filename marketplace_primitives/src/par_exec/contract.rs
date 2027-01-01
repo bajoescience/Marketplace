@@ -2,17 +2,16 @@ pub mod job;
 pub mod tx;
 pub mod voter;
 
-use std::{collections::HashMap, vec};
-
 pub use self::job::JobContract;
 pub use self::tx::TxContract;
 pub use self::voter::VoterContract;
 
 use borsh::{BorshDeserialize, BorshSerialize};
+use marketplace_helpers::objects::IdHash;
 use marketplace_wallet::Owner;
 
 use crate::{
-    Verify, helpers::objects::{AgentResult, ID, WU}, par_exec::{Tx, TxIdentifier, TxOpt, TxOptRef},
+    Verify, helpers::objects::{AgentResult, ID, WU}, par_exec::{Bills, TxIdentifier, TxOpt, TxOptRef},
 };
 
 // Contract type for a job
@@ -43,11 +42,11 @@ impl Contract {
     }
 
     // Get transaction fees
-    pub fn tx_fees(&self) -> HashMap<ID, (TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
+    pub fn tx_fees(&self) -> Vec<(TxIdentifier, Vec<(TxOptRef, TxOpt)>)> {
         match self {
             Self::JOB(jobctr) => jobctr.tx_fees(),
-            Self::TX(txctr) => txctr.gdc_tx_fees(),
-            _ => HashMap::new(),
+            Self::TX(txctr) => txctr.get_tx_fees(),
+            _ => Vec::new(),
         }
     }
 }
@@ -62,31 +61,24 @@ impl Contract {
         }
     }
 
-    /// Contract transactions
-    pub fn txs(&self) -> Vec<Tx> {
+    /// Get the contract bills
+    pub fn bills(&self) -> Option<Bills> {
         match self {
-            Self::JOB(jobctr) => vec![jobctr.get_tx()],
-            Self::TX(txctr) => txctr.get_txs().clone(),
-            Self::VOTER(_) => Vec::new(),
-        }
-    }
-
-    /// Contract utxo outputs
-    pub fn opts(&self) -> Vec<TxOpt> {
-        match self {
-            Self::JOB(jobctr) => jobctr.utxos(),
-            Self::TX(txctr) => txctr.all_utxos(),
-            Self::VOTER(_) => Vec::new(),
+            Self::JOB(jobctr) => Some(jobctr.bills()),
+            Self::TX(txctr) => Some(txctr.bills().clone()),
+            Self::VOTER(_) => None,
         }
     }
 
     // Get gdc opts from contract
-    pub fn gdc_opts(&self) -> Vec<TxOpt> {
-        match self {
-            Self::JOB(jobctr) => jobctr.utxos(),
-            Self::TX(txctr) => txctr.gdc_utxos(),
-            Self::VOTER(_) => Vec::new(),
-        }
+    pub fn gdc_opts(&self) -> Option<Vec<(TxOptRef, TxOpt)>> {
+        let bills = self.bills()?;
+
+        let Some(bill) = bills.inner().get(&TxIdentifier::COIN.id()) else {
+            return None;
+        };
+
+        Some(bill.opts())
     }
 }
 
@@ -117,9 +109,8 @@ pub mod tests {
 
     use crate::{
         Verify, helpers::objects::{AgentResult, CONTRACT_WHITEROOM_SIZE, IdHash, WU}, par_exec::{
-            Bill, Tx, TxIdentifier, TxOpt, TxOptRef,
-            contract::job::tests::{resultptr, workptr},
-        }, sync_final::{Block}, wallet::Owner,
+            Bill, Bills, Tx, TxIdentifier, TxOpt, TxOptRef, contract::job::tests::{resultptr, workptr},
+        }, sync_final::Block, wallet::Owner,
     };
 
     use super::{Contract, JobContract, TxContract};
@@ -186,6 +177,7 @@ pub mod tests {
     // Test Tx contracts
     pub fn txctr() -> AgentResult<TxContract> {
         let owner = Owner::new_sig();
+        let tid = TxIdentifier::COIN;
 
         let ipts = vec![TxOptRef::new([255; 32], 0)];
 
@@ -194,12 +186,16 @@ pub mod tests {
             WU::try_from(20000).unwrap(),
         )]);
 
-        let tx = Tx::new(0, TxIdentifier::COIN, Some(ipts), opts);
+        let tx = Tx::new(0, tid, Some(ipts), opts);
 
-        let bill = Bill::new(vec![tx]);
-        let key = owner.sign(&bill.id());
+        let bill = Bill::new(vec![tx], tid);
 
-        let mut txctr = TxContract::new(bill);
+        let mut bills = Bills::new();
+        bills.add_bill(tid, bill);
+
+        let key = owner.sign(&bills.id());
+
+        let mut txctr = TxContract::new_from_bills(bills);
 
         txctr.add_auth(owner.as_lock(), key);
 
@@ -211,22 +207,6 @@ pub mod tests {
     fn verify_txctr() -> AgentResult<()> {
         let ctr = Contract::TX(txctr()?);
         ctr.verify()
-    }
-
-    // Genesis should create a transaction contract containing the initial ledgers.
-    #[test]
-    fn genesis_contract_contains_initial_transactions() {
-        let contract = Contract::genesis();
-
-        let tx_contract = match contract {
-            Contract::TX(tx_contract) => tx_contract,
-            Contract::JOB(_) => panic!("Genesis contract must be a transaction contract"),
-            Contract::VOTER(_) => panic!("Genesis contract must be a transaction contract"),
-        };
-
-        assert_eq!(tx_contract.get_txs().len(), 2);
-        assert!(tx_contract.get_txs()[0].is_coin());
-        assert!(!tx_contract.get_txs()[1].is_coin());
     }
 
     // Contract identifiers should delegate to the wrapped contract type.

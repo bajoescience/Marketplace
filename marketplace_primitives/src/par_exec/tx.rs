@@ -26,10 +26,16 @@ use chrono::{TimeZone, Utc};
 ///
 /// - `Token` represents any other currency with it's own identification `ID`
 /// being it's account hash
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Copy)]
 pub enum TxIdentifier {
     COIN,
     TOKEN(Option<ID>),
+}
+
+impl PartialEq for TxIdentifier {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
 }
 
 /// ## Transaction `Tx`
@@ -227,15 +233,12 @@ impl Tx {
             ),
         ];
 
-        // This timestamp is a constant
-        let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
-
         Self {
             ver: 0,
             tid: TxIdentifier::COIN,
             ipts: vec![],
             opts,
-            timestamp: dt.timestamp() as u64,
+            timestamp: functions::genesis_timestamp(),
         }
     }
 
@@ -250,21 +253,18 @@ impl Tx {
             TxOpt::new(owner.as_lock(), amount)  
         ];
 
-        // This timestamp is a constant
-        let dt = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
-
         Self {
             ver: 0,
             tid: TxIdentifier::COIN,
             ipts: vec![],
             opts,
-            timestamp: dt.timestamp() as u64,
+            timestamp: functions::genesis_timestamp(),
         }
     }
 
     // GTT token
     pub fn gtt() -> Self {
-        // TODO: Belongs to founder
+        // Initiated by founder
         let opts = vec![TxOpt::new(
             Lock::SIG(functions::founders()),
             WU::try_from(10u128.pow(20)).unwrap(),
@@ -287,17 +287,13 @@ impl Tx {
         gtt.set_tid(tid).unwrap();
         gtt
     }
-
-    // TODO: Change this to use the inputs to fetch the referenced outputs
-    // and use state to verify the tx
-    // this should be done in state
 }
 
 // Getter functions
 impl Tx {
     // Get Tokenid
-    pub fn tid(&self) -> &TxIdentifier {
-        &self.tid
+    pub fn tid(&self) -> TxIdentifier {
+        self.tid
     }
 
     // Get GTT tid

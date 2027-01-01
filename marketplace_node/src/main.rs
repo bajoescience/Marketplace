@@ -1,15 +1,15 @@
-use std::{env, eprintln, fs, path::PathBuf, println, sync::Arc, vec};
+use std::{eprintln, fs, path::{Path, PathBuf}, println, sync::Arc};
 
+use clap::Parser;
 use marketplace_core::Core;
 use marketplace_helpers::{
-    functions, objects::{IdHash, StdResult, WU, WorkSize},
+    objects::{CONTRACT_WHITEROOM_SIZE, StdResult},
 };
 use marketplace_ledger::{Blockchain, DefaultBalances};
-use marketplace_p2p::{NetworkMessage, ProtocolMessage, channel, network::MarketplaceNetwork};
-use marketplace_primitives::{
-    par_exec::{ExecuteTime, JobContract, TxOptRef, WorkPtr, work::WorkPtrIpts}, sync_final::Block,
-};
-use marketplace_wallet::{Owner};
+use marketplace_node::Args;
+use marketplace_p2p::{NetworkMessage, network::MarketplaceNetwork};
+use marketplace_wallet::{Owner, Wallet};
+use marketplace_worker::DefaultWorker;
 use tokio::{runtime::Builder, sync::RwLock};
 
 fn main() -> StdResult<()> {
@@ -19,47 +19,86 @@ fn main() -> StdResult<()> {
         .build()?;
 
     runtime.block_on(async {
-        let mut args = env::args();
-
-        // Program name
-        args.next();
+        let bootstrap_nodes = vec![];
+        let args = Args::parse();
 
         // Host
-        let host: String = args.next().expect("Error: Provide a host");
+        // First program input
+        let host = args.host;
 
-        // Get marketplace channels
+        // Second program input
+        let is_bootstrap = args.is_bootstrap;
+
+        // Marketplace Node Wallet
+        // Second program input
+        let node_identity_path = args.core_keypair_file;
+
+        // Network identity
+        // Third program input
+        let network_identity_path = args.network_keypair_file;
+
+        // Get marketplace network channels
         let (network_handle, mut core_inbound, network_channels) = 
-            channel::channels(512);
+            marketplace_p2p::channel::channels(512);
 
         // Create network
-        let mut network = MarketplaceNetwork::new(&host, None)?;
-
-        if &host != "9999" {
-            network.connect_peer("/ip4/127.0.0.1/tcp/9999")?
-        }
-        println!("\nMarketplace node is live\n");
+        let network = MarketplaceNetwork::new(
+            &host, 
+            network_identity_path,
+            is_bootstrap,
+            bootstrap_nodes
+        )?;
+        
 
         // Start network task
-        let network_task =tokio::spawn(async move {
+        let network_task = tokio::spawn(async move {
             if let Err(e) = network.run(network_channels).await {
-                eprintln!("Netwwork has stopped: {}\n", e)
+                eprintln!("Network has stopped: {}\n", e)
             }
         });
 
-        // Node identity used to vote on blocks
-        let owner = Owner::new_sig();
+        println!("\n The Marketplace node is now live\n");
 
-        // Test
-        let genesis_block = Block::test_genesis(&owner);
+        // Node identity used to vote on blocks and work
+        let owner = Owner::SIG(
+            Wallet::load_or_create_wallet(node_identity_path)?
+        );
+
+        // Initialize Marketplace Worker
+        let (worker_handle, mut result_inbound, worker_channel) = 
+            marketplace_worker::channel::channels(512);
+
+        let worker = DefaultWorker::new(owner.clone(), 2).await?;
+
+        // Run Marketplace Worker
+        let worker_task = tokio::spawn(async move {
+            worker.run(worker_channel).await
+        });
 
         // Blockchain
-        let path = test_db("main");
-        let chain = Arc::new(RwLock::new(Blockchain::<DefaultBalances>::test(
-            &path, 
-            genesis_block.clone()
-        ).unwrap()));
 
-        let core = Core::new(Arc::clone(&chain), owner.clone(), network_handle);
+        let path = db()?;
+        let chain = Arc::new(RwLock::new(Blockchain::<DefaultBalances>::init(
+            &path,
+        )?));
+
+        let core = Core::new(
+            Arc::clone(&chain), 
+            owner.clone(), 
+            network_handle,
+            Some(worker_handle)
+        );
+
+        // Spawn task to listen for results from worker
+        let worker_core_clone = Arc::clone(&core);
+        let worker_results_task = tokio::spawn(async move {
+            while let Some((result, key)) = result_inbound.recv().await {
+
+                if let Err(e) = worker_core_clone.publish_resultpr(result, key).await {
+                    eprintln!("{}", e);
+                };
+            }
+        });
 
         while let Some(msg) = core_inbound.recv().await {
             let core_clone = Arc::clone(&core);
@@ -77,7 +116,7 @@ fn main() -> StdResult<()> {
                         req_id,
                         ..
                     } => {
-                        // TODO: Handle request
+                        // Handle request
                         if let Err(e) = core_clone.handle_request(req, req_id).await {
                             eprintln!("{}\n", e)
                         };
@@ -87,7 +126,12 @@ fn main() -> StdResult<()> {
         }
 
         network_task.abort();
+        worker_task.abort();
+        worker_results_task.abort();
+
         let _ = network_task.await;
+        let _ = worker_task.await;
+        let _ = worker_results_task.await;
 
         Ok(())
     })
@@ -103,34 +147,11 @@ fn test_db(name: &str) -> PathBuf {
     path
 }
 
-fn new_job(owner: &Owner, block: &Block) -> ProtocolMessage {
-    let work_addr = functions::dum_bytes();
-    let money_size = WorkSize::build(WU::GDB()).unwrap();
+fn db() -> StdResult<PathBuf> {
+    let dir = Path::new("ledger");
 
-    let txs = block.body().ctrs().get(0).unwrap().txs();
-    let tx = txs.get(0).unwrap();
-    let tx_opt = tx.opts().get(0).unwrap();
+    // Create ledger folder if it does not exist
+    fs::create_dir_all(dir)?;
 
-    let ipts = WorkPtrIpts {
-        utxos: vec![TxOptRef::new(tx.id(), 0)],
-        size: WorkSize::build(tx_opt.amount()).unwrap()
-    };
-    let remainder = owner.as_lock();
-
-    let workptr = WorkPtr::new(
-        work_addr,
-        money_size,
-        ipts,
-        remainder,
-        *block.header(),
-        ExecuteTime::NOW,
-    );
-
-    // Sign workptr using owner
-    let key = owner.sign(&workptr.id());
-
-    let mut jobctr = JobContract::new(workptr);
-    jobctr.add_auth(owner.as_lock(), key);
-
-    ProtocolMessage::Job(jobctr)
+    Ok(dir.join("blockchain.db"))
 }

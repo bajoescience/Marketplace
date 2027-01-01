@@ -2,7 +2,7 @@ use std::format;
 
 use crate::{
     Verify,
-    helpers::objects::{ID, IdHash, WorkAddr},
+    helpers::objects::{ID, IdHash},
     par_exec::WRVote,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -12,14 +12,20 @@ use marketplace_helpers::{
 };
 use marketplace_wallet::{Lock, crypto::WRProof};
 
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
+pub enum ResultError {
+    InsufficientGas,
+    ExecutionFailed
+}
+
 /// # Result Info
 ///
 /// `Result Info` contains information on a execution result all
 /// whiteroom members should agree on.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct ResultInfo {
-    // Result hash of work executed
-    opt_hash: ID,
+    // Result work executed
+    opt: Result<Vec<u8>, ResultError>,
 
     // WU spent
     spent: WorkSize,
@@ -27,12 +33,12 @@ pub struct ResultInfo {
 
 impl ResultInfo {
     // New result
-    pub fn new(opt_hash: ID, spent: WorkSize) -> Self {
-        Self { opt_hash, spent }
+    pub fn new(opt: Result<Vec<u8>, ResultError>, spent: WorkSize) -> Self {
+        Self { opt, spent }
     }
 
-    pub fn opt_hash(&self) -> ID {
-        self.opt_hash
+    pub fn opt(&self) -> &Result<Vec<u8>, ResultError> {
+        &self.opt
     }
 
     pub fn spent(&self) -> WorkSize {
@@ -52,64 +58,10 @@ impl PartialEq for ResultInfo {
 /// to reference the result of a work execution stored on a decentralized storage newtork.
 ///
 /// The `ResultPtr` also references the work ID which is the hash of the `WorkPtr`
-///
-/// ## Examples
-///
-/// **NOTE: The values used in this example are dummy values**
-///
-/// ```
-/// use marketplace_primitives::{par_exec::{ResultInfo, ResultPtr}, Verify};
-/// use marketplace_helpers::objects::{WU, IdHash, WorkSize};
-/// use marketplace_wallet::{crypto::Crypto, Owner};
-///
-/// // Hash of WorkPtr
-/// let work_id = [25u8; 32];
-/// let work_size = WU::try_from(20000).unwrap();
-///
-/// // Whiteroom member
-/// let owner = Owner::new_sig();
-///
-/// // Result Information
-/// let result = ResultInfo::new(
-///     [25u8; 32],
-///     WorkSize::build(work_size).unwrap()
-/// );
-///
-/// // Address of result on decentralized storage network
-/// let res_addr = [25u8; 32];
-///
-/// // Proof of whiteroom membership
-/// // which must be less than the epoch's
-/// // VRF threshold
-/// let crypto = Crypto::new(&owner);
-/// let wr_proof = crypto
-///     .attempt_wr(
-///         // Job seed (see Crypto module)
-///         &[25u8; 32],
-///
-///         // VDF difficulty (see Crypto module)
-///         20)
-///     .unwrap();
-///
-/// let mut resultptr = ResultPtr::new(
-///     work_id,
-///     result,
-///     wr_proof,
-///     res_addr,
-///     owner.as_wr_lock(),
-/// );
-/// // Verify it's a valid Result pointer
-/// assert!(resultptr.verify().is_ok());
-///
-/// ```
-// Pointer to work output
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone)]
 pub struct ResultPtr {
     // ID of referenced WorkPtr
     work_id: ID,
-
-    // Address of where work result is stored
-    res_addr: WorkAddr,
 
     // Result information
     result: ResultInfo,
@@ -142,21 +94,63 @@ impl PartialEq for ResultPtr {
 }
 
 impl ResultPtr {
-    /// Create a new `ResultPtr`
-    ///
-    /// # Examples
-    ///
-    /// **See ResultPtr docs**
+/// Create a new `ResultPtr`
+///
+///
+/// ## Examples
+///
+/// **NOTE: The values used in this example are dummy values**
+///
+/// ```
+/// use marketplace_primitives::{par_exec::{ResultInfo, ResultPtr}, Verify};
+/// use marketplace_helpers::objects::{WU, IdHash, WorkSize};
+/// use marketplace_wallet::{crypto::Crypto, Owner};
+///
+/// // Hash of WorkPtr
+/// let work_id = [25u8; 32];
+/// let work_size = WU::try_from(20000).unwrap();
+///
+/// // Whiteroom member
+/// let owner = Owner::new_sig();
+///
+/// // Result Information
+/// let result = ResultInfo::new(
+///     Ok(vec![0]),
+///     WorkSize::build(work_size).unwrap()
+/// );
+///
+/// // Proof of whiteroom membership
+/// // which must be less than the epoch's
+/// // VRF threshold
+/// let crypto = Crypto::new(&owner);
+/// let wr_proof = crypto
+///     .attempt_wr(
+///         // Job seed (see Crypto module)
+///         &[25u8; 32],
+///
+///         // VDF difficulty (see Crypto module)
+///         20)
+///     .unwrap();
+///
+/// let mut resultptr = ResultPtr::new(
+///     work_id,
+///     result,
+///     wr_proof,
+///     owner.as_wr_lock(),
+/// );
+/// // Verify it's a valid Result pointer
+/// assert!(resultptr.verify().is_ok());
+///
+/// ```
+// Pointer to work output
     pub fn new(
         work_id: ID,
         result: ResultInfo,
         wr_proof: WRProof,
-        res_addr: WorkAddr,
         witness: Lock,
     ) -> Self {
         Self {
             work_id,
-            res_addr,
             witness,
             result,
             wr_proof,
@@ -176,10 +170,6 @@ impl ResultPtr {
 
     pub fn wr_proof(&self) -> &WRProof {
         &self.wr_proof
-    }
-
-    pub fn res_addr(&self) -> &WorkAddr {
-        &self.res_addr
     }
 
     pub fn witness(&self) -> Lock {
@@ -241,7 +231,7 @@ mod tests {
         objects::{VRF_T, WU},
     };
     use marketplace_wallet::{Owner, crypto::Crypto};
-    use std::assert_eq;
+    use std::{assert_eq, vec};
 
     pub fn wr_proof(owner: &Owner, vrf_t: VRF_T) -> WRProof {
         let crypto = Crypto::new(owner);
@@ -255,7 +245,7 @@ mod tests {
 
     fn res_ptr(spent: WorkSize, owner: &Owner, wr_proof: WRProof) -> ResultPtr {
         let result = ResultInfo {
-            opt_hash: dum_bytes(),
+            opt: Ok(dum_bytes().to_vec()),
             spent,
         };
 
@@ -263,7 +253,6 @@ mod tests {
             dum_bytes(),
             result,
             wr_proof,
-            dum_bytes(),
             owner.as_wr_lock(),
         )
     }
@@ -274,16 +263,14 @@ mod tests {
         let owner = Owner::new_sig();
         let result_hash = [7u8; 32];
         let work_id = [8u8; 32];
-        let address = [9u8; 32];
         let spent = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
-        let result = ResultInfo::new(result_hash, spent);
+        let result = ResultInfo::new(Ok(result_hash.to_vec()), spent);
         let proof = wr_proof(&owner, [2; 32]);
-        let result_ptr = ResultPtr::new(work_id, result, proof, address, owner.as_wr_lock());
+        let result_ptr = ResultPtr::new(work_id, result, proof, owner.as_wr_lock());
 
         assert_eq!(result_ptr.work_id(), work_id);
-        assert_eq!(result_ptr.result().opt_hash(), result_hash);
+        assert_eq!(*result_ptr.result().opt().as_ref().unwrap(), result_hash);
         assert_eq!(result_ptr.result().spent().into(), spent.into());
-        assert_eq!(result_ptr.res_addr(), &address);
         assert_eq!(result_ptr.witness(), owner.as_wr_lock());
         assert_eq!(result_ptr.as_vote(), result_ptr.result().id());
     }
@@ -293,27 +280,24 @@ mod tests {
     fn result_pointers_compare_result_information() {
         let owner = Owner::new_sig();
         let spent = WorkSize::build(WU::try_from(20000).unwrap()).unwrap();
-        let result = ResultInfo::new([4u8; 32], spent);
+        let result = ResultInfo::new(Ok(vec![4u8; 32]), spent);
         let proof = wr_proof(&owner, [2; 32]);
         let first = ResultPtr::new(
             [1u8; 32],
             result.clone(),
             proof.clone(),
-            [2u8; 32],
             owner.as_wr_lock(),
         );
         let matching = ResultPtr::new(
             [3u8; 32],
             result,
             proof.clone(),
-            [4u8; 32],
             owner.as_wr_lock(),
         );
         let different = ResultPtr::new(
             [5u8; 32],
-            ResultInfo::new([6u8; 32], spent),
+            ResultInfo::new(Ok(vec![6u8; 32]), spent),
             proof,
-            [7u8; 32],
             owner.as_wr_lock(),
         );
 

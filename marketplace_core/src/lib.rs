@@ -41,11 +41,11 @@ use marketplace_ledger::{Balances, Blockchain, Jobs, Mempool};
 use marketplace_p2p::{ProtocolMessage, channel::NetworkHandle, message::{NetworkRequest, NetworkResponse}};
 use marketplace_primitives::{
     par_exec::{Contract, JobContract, ResultPtr, TxContract}, sync_final::{
-        Block, BlockHeader, Proposal, Validated,  voter::{validator::ValidatedWR},
+        BlockHeader, Proposal, Validated,  voter::{validator::ValidatedWR},
     },
 };
 use marketplace_wallet::{Key, Owner};
-use marketplace_worker::Worker;
+use marketplace_worker::{channel::WorkerHandle};
 use tokio::{sync::{RwLock, RwLockReadGuard, RwLockWriteGuard}, task::JoinHandle, time};
 
 /// This is the `Core` data structure that manages the state of the Marketplace node.
@@ -61,18 +61,19 @@ pub struct Core<B: Balances + Send + Sync> {
     chain: Arc<RwLock<Blockchain<B>>>,
 
     // Cache of active jobs
-    jobs: Jobs,
+    jobs: Arc<Jobs>,
 
     // Mempool containing finalized contracts
     mempool: Mempool,
-
-    // Worker that executes a VDF, and a Job
 
     // Node authentication
     owner: Owner,
 
     // Network to broadcast messages
     network: NetworkHandle,
+
+    // Worker that executes a VDF, and a Job
+    worker: Option<WorkerHandle>,
 
     // Sync final future
     sync_final: Mutex<Option<JoinHandle<()>>>,
@@ -89,7 +90,12 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     ///
     /// The `owner` is used to authenticate a node, and it is used to vote
     /// as proposer or validator of blocks on the network.
-    pub fn new(chain: Arc<RwLock<Blockchain<B>>>, owner: Owner, network: NetworkHandle) -> Arc<Self> {
+    pub fn new(
+        chain: Arc<RwLock<Blockchain<B>>>, 
+        owner: Owner, 
+        network: NetworkHandle,
+        worker: Option<WorkerHandle>,
+    ) -> Arc<Self> {
         // Initialize the blockchain as the dead state
 
         // TODO: Update chain with blocks from network first
@@ -110,6 +116,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
             mempool,
             owner,
             network,
+            worker,
             sync_final: Mutex::new(None),
         });
 
@@ -166,7 +173,7 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         match message {
             ProtocolMessage::Job(jobctr) => self.handle_job(jobctr).await,
             ProtocolMessage::Result(result, key) => self.handle_result_ptr(result, key).await,
-            ProtocolMessage::Tx(txctr) => self.handle_bill(txctr).await,
+            ProtocolMessage::Tx(txctr) => self.handle_txctr(txctr).await,
             ProtocolMessage::Proposal(proposal) => {
                 println!("Received Proposal for block index {} \n", proposal.header().index());
 
@@ -237,6 +244,19 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 
         Ok(())
     }
+
+    // Publish ResultPtr Received from the Worker
+    pub async fn publish_resultpr(self: &Arc<Self>, result: ResultPtr, key: Key) -> AgentResult<()> {
+        self.handle_result_ptr(result.clone(), key.clone()).await?;
+
+        // Send Results
+        self.network.broadcast(
+            ProtocolMessage::Result(result, key)
+        ).await
+        .expect("Error: Unable to send ResultPtr to network");
+
+        Ok(())
+    }
 }
 
 // Handle network messages
@@ -280,11 +300,10 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
         // Get list of utxos refernced by the job as inputs
         // if any error occurs, the utxo's should be returned to state
         let utxos = {
-            self.read_from_chain().await.get_workptr_utxos(&jobctr)?
+            self.read_from_chain().await
+                .state()
+                .get_workptr_utxos(&jobctr)?
         };
-
-        // Store job contract in jobs to be handled
-        self.jobs.add_contract(jobctr, utxos);
 
         // If workptr is recent, execute it with worker
         let is_recent = {
@@ -293,7 +312,16 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
 
         if is_recent {
             // TODO: Execute work
+            if let Some(workhandle) = &self.worker {
+                workhandle
+                    .send_job(jobctr.clone())
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
         }
+
+        // Store job contract in jobs to be handled
+        self.jobs.add_contract(jobctr, utxos).await;
 
         Ok(())
     }
@@ -342,7 +370,9 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
                 .expect("Illegal: Contract should still exist");
 
             {
-                self.read_from_chain().await.revert_jobctr_utxos(utxos);
+                self.read_from_chain().await
+                    .state()
+                    .revert_jobctr_utxos(utxos);
             }
         }
 
@@ -350,11 +380,13 @@ impl<B: Balances + Send + Sync + 'static> Core<B> {
     }
 
     // Handle bill
-    async fn handle_bill(&self, txctr: TxContract) -> AgentResult<()> {
+    async fn handle_txctr(&self, txctr: TxContract) -> AgentResult<()> {
         let chain = self.read_from_chain().await;
 
         // Get each transaction inputs from the
-        chain.get_bill_utxos(&txctr)?;
+        chain
+            .state()
+            .get_txctr_utxos(&txctr)?;
 
         // Add TxContract to chain
         chain.add_ctrs(vec![Contract::TX(txctr)]);
@@ -871,7 +903,7 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
     ///
     /// This process happens every epoch in a constant loop
     async fn handle_epoch(&self) {
-        let jobs = self.jobs.get_pending_jobs();
+        let jobs = self.jobs.take_pending_jobs();
 
         // Add ctrs to cache
         self.read_from_chain().await.add_ctrs(jobs);
@@ -891,7 +923,7 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
 
             // Handle epoch
             self.handle_epoch().await;
-            println!("Assembling block index {} \n", prev_header.index() + 1);
+            println!("Assembling Block {} \n", prev_header.index() + 1);
 
             // Prepare a new block
             match self.propose_block().await {
@@ -971,7 +1003,9 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
                     functions::from_bytes(&blockinfo.header().id())
                 );
 
-                chain.publish_blockinfo(blockinfo, &self.jobs).unwrap();
+                chain
+                    .publish_blockinfo(blockinfo, &self.jobs)
+                    .unwrap();
             }
 
             // Clear mempool to start handle_sync again
@@ -997,10 +1031,10 @@ mod tests {
         ProtocolMessage, channel,
         message::{NetworkCommand, NetworkRequest, NetworkResponse},
     };
-    use marketplace_primitives::sync_final::voter::validator::ValidatedWR;
+    use marketplace_primitives::{par_exec::WorkIpt, sync_final::voter::validator::ValidatedWR};
     use marketplace_primitives::{
         par_exec::{
-            Bill, Contract, ExecuteTime, JobContract, Tx, TxContract, TxIdentifier, TxOpt,
+            Bill, Bills, Contract, ExecuteTime, JobContract, Tx, TxContract, TxIdentifier, TxOpt,
             TxOptRef, Whiteroom, WorkPtr, work::WorkPtrIpts,
         },
         sync_final::{
@@ -1008,7 +1042,7 @@ mod tests {
             Validated,
         },
     };
-    use marketplace_wallet::Owner;
+    use marketplace_wallet::{Owner};
     use tokio::sync::RwLock;
 
     use super::Core;
@@ -1021,6 +1055,15 @@ mod tests {
         ));
         let _ = fs::remove_file(&path);
         path
+    }
+
+    fn tx_contract_from_bill(bill: Bill, owner: &Owner) -> TxContract {
+        let mut bills = Bills::new();
+        bills.add_bill(bill.get_tid(), bill);
+        let mut contract = TxContract::new_with_auth(bills, HashMap::new());
+        let contract_id = contract.id();
+        contract.add_auth(owner.as_lock(), owner.sign(&contract_id));
+        contract
     }
 
     fn core(
@@ -1041,7 +1084,7 @@ mod tests {
         tokio::spawn(async move {
             while network_channels.outbound.recv().await.is_some() {}
         });
-        let core = Core::new(chain, Owner::new_sig(), network_handle);
+        let core = Core::new(chain, Owner::new_sig(), network_handle, None);
 
         (path, runtime, core)
     }
@@ -1062,7 +1105,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime_guard = runtime.enter();
         let (network_handle, _inbound, network_channels) = channel::channels(16);
-        let core = Core::new(chain, Owner::new_sig(), network_handle);
+        let core = Core::new(chain, Owner::new_sig(), network_handle, None);
 
         (path, runtime, core, network_channels.outbound)
     }
@@ -1087,7 +1130,7 @@ mod tests {
         tokio::spawn(async move {
             while network_channels.outbound.recv().await.is_some() {}
         });
-        let core = Core::new(chain, owner.clone(), network_handle);
+        let core = Core::new(chain, owner.clone(), network_handle, None);
 
         (path, runtime, core)
     }
@@ -1209,9 +1252,15 @@ mod tests {
     }
 
     fn work_job(owner: &Owner, address: u8) -> JobContract {
+        let gas = marketplace_helpers::objects::WorkSize::build(WU::try_from(10_000).unwrap()).unwrap();
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [address; 32],
+        };
+
         let work = WorkPtr::new(
-            [address; 32],
-            marketplace_helpers::objects::WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: vec![TxOptRef::new([255; 32], 0)],
                 size: marketplace_helpers::objects::WorkSize::build(
@@ -1234,7 +1283,8 @@ mod tests {
             Some(vec![TxOpt::new(owner.as_lock(), amount)]),
         );
         let reference = TxOptRef::new(funding_tx.id(), 0);
-        with_chain_write(core, |chain| chain.state().put_opts(&funding_tx));
+        let bill = Bill::new(vec![funding_tx], TxIdentifier::COIN);
+        with_chain_write(core, |chain| chain.state().put_bill_opts(&bill));
         reference
     }
 
@@ -1247,7 +1297,8 @@ mod tests {
             Some(vec![TxOpt::new(owner.as_voter_lock(), amount)]),
         );
         with_chain_write(core, |chain| {
-            chain.state().put_opts(&funding_tx);
+            let bill = Bill::new(vec![funding_tx], TxIdentifier::COIN);
+            chain.state().put_bill_opts(&bill);
         });
     }
 
@@ -1257,7 +1308,7 @@ mod tests {
             TxIdentifier::COIN,
             Some(vec![reference]),
             Some(vec![TxOpt::new(owner.as_lock(), amount)]),
-        )])
+        )], TxIdentifier::COIN)
     }
 
     // Build an authenticated consensus for a specific header using one funded voter.
@@ -1390,7 +1441,8 @@ mod tests {
                 WU::try_from(1_000).unwrap(),
             )]),
         );
-        let tx_contract = TxContract::new(Bill::new(vec![tx]));
+        let mut tx_contract = TxContract::new();
+        tx_contract.add_bill(TxIdentifier::COIN, Bill::new(vec![tx], TxIdentifier::COIN));
         let block = Block::new(
             Block::genesis().header(),
             BlockBody::new(vec![Contract::TX(tx_contract)]),
@@ -1590,7 +1642,7 @@ mod tests {
         let _runtime_guard = runtime.enter();
         let (network_handle, _inbound, network_channels) = channel::channels(16);
         let mut commands = network_channels.outbound;
-        let core = Core::new(chain, owner.clone(), network_handle);
+        let core = Core::new(chain, owner.clone(), network_handle, None);
         let genesis_header = with_chain(&core, |chain| chain.latest_header());
         let local_block = Block::empty(&genesis_header);
         let local_info = consensused_blockinfo(&core, local_block, 0, None);
@@ -1599,7 +1651,7 @@ mod tests {
 
         let peer_block = Block::new(
             &genesis_header,
-            BlockBody::new(vec![Contract::TX(TxContract::new(Bill::new(Vec::new())))]),
+            BlockBody::new(vec![Contract::TX(TxContract::new())]),
         );
         let peer_header = *peer_block.header();
         let validation_seed = with_chain(&core, |chain| chain.latest_header().id());
@@ -1692,15 +1744,14 @@ mod tests {
         let amount = WU::try_from(1_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
         let bill = spending_bill(reference, &owner, amount);
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let tx_contract = TxContract::new_with_auth(bill.clone(), auth);
+        let tx_contract = tx_contract_from_bill(bill.clone(), &owner);
+        let contract_id = tx_contract.id();
         let message = ProtocolMessage::Tx(tx_contract);
 
         let result = runtime.block_on(core.handle_message(message, vec![1]));
 
         assert!(result.is_ok());
-        assert!(with_chain(&core, |chain| chain.cache().contains_key(&bill.id())));
+        assert!(with_chain(&core, |chain| chain.cache().contains_key(&contract_id)));
         assert_eq!(
             with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
             WU::default()
@@ -1715,7 +1766,7 @@ mod tests {
         let job = work_job(&owner, 23);
         let id = job.id();
 
-        core.jobs.add_contract(job, Vec::new());
+        runtime.block_on(core.jobs.add_contract(job, Vec::new()));
         core.jobs.handle_consensus(id);
         runtime.block_on(core.handle_epoch());
 
@@ -1727,18 +1778,16 @@ mod tests {
     // A valid funded bill should reserve its referenced UTXO and add the
     // corresponding transaction contract to the blockchain cache.
     #[test]
-    fn handle_bill_adds_transaction_contract_to_cache() -> AgentResult<()> {
-        let (path, runtime, core) = core("handle_bill");
+    fn handle_txctr_adds_transaction_contract_to_cache() -> AgentResult<()> {
+        let (path, runtime, core) = core("handle_txctr");
         let owner = Owner::new_sig();
         let amount = WU::try_from(25_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
         let bill = spending_bill(reference, &owner, amount);
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let tx_contract = TxContract::new_with_auth(bill, auth);
+        let tx_contract = tx_contract_from_bill(bill, &owner);
 
         let contract_id = tx_contract.id();
-        runtime.block_on(core.handle_bill(tx_contract))?;
+        runtime.block_on(core.handle_txctr(tx_contract))?;
 
         assert!(with_chain(&core, |chain| chain.take_ctr(contract_id)).is_some());
         assert_eq!(
@@ -1753,8 +1802,8 @@ mod tests {
     // A handled bill must preserve every referenced input if the bill creates
     // more coin value than it spends.
     #[test]
-    fn handle_bill_rejects_inflated_output_and_preserves_utxo() {
-        let (path, runtime, core) = core("handle_bill_inflated");
+    fn handle_txctr_rejects_inflated_output_and_preserves_utxo() {
+        let (path, runtime, core) = core("handle_txctr_inflated");
         let owner = Owner::new_sig();
         let input_amount = WU::try_from(10_000).unwrap();
         let input_reference = fund_owner(&core, &owner, input_amount);
@@ -1766,12 +1815,10 @@ mod tests {
                 owner.as_lock(),
                 WU::try_from(25_000).unwrap(),
             )]),
-        )]);
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let tx_contract = TxContract::new_with_auth(bill, auth);
+        )], TxIdentifier::COIN);
+        let tx_contract = tx_contract_from_bill(bill, &owner);
 
-        assert!(runtime.block_on(core.handle_bill(tx_contract)).is_err());
+        assert!(runtime.block_on(core.handle_txctr(tx_contract)).is_err());
         assert!(with_chain(&core, |chain| chain.cache().is_empty()));
         assert_eq!(
             with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
@@ -1789,12 +1836,17 @@ mod tests {
         let owner = Owner::new_sig();
         let amount = WU::try_from(10_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
+        let gas = marketplace_helpers::objects::WorkSize::build(amount).unwrap();
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [71; 32],
+        };
         let work = WorkPtr::new(
-            [71; 32],
-            marketplace_helpers::objects::WorkSize::build(amount).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: vec![reference],
-                size: marketplace_helpers::objects::WorkSize::build(amount).unwrap(),
+                size: gas,
             },
             owner.as_lock(),
             *Block::genesis().header(),
@@ -1827,12 +1879,17 @@ mod tests {
         let owner = Owner::new_sig();
         let input_amount = WU::try_from(10_000).unwrap();
         let reference = fund_owner(&core, &owner, input_amount);
-        let work = WorkPtr::new(
-            [72; 32],
-            marketplace_helpers::objects::WorkSize::build(
+        let gas = marketplace_helpers::objects::WorkSize::build(
                 WU::try_from(25_000).unwrap(),
             )
-            .unwrap(),
+            .unwrap();
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [72; 32],
+        };
+        let work = WorkPtr::new(
+            work_ipt,
             WorkPtrIpts {
                 utxos: vec![reference],
                 size: marketplace_helpers::objects::WorkSize::build(
@@ -1869,9 +1926,14 @@ mod tests {
         let reference = fund_owner(&core, &owner, input_amount);
         let missing_header =
             BlockHeader::new(Block::genesis().header(), &BlockBody::new(Vec::new()));
+        let gas = marketplace_helpers::objects::WorkSize::build(input_amount).unwrap();
+        let work_ipt = WorkIpt {
+            ipt: vec![0],
+            gas,
+            stall: [73; 32],
+        };
         let work = WorkPtr::new(
-            [73; 32],
-            marketplace_helpers::objects::WorkSize::build(input_amount).unwrap(),
+            work_ipt,
             WorkPtrIpts {
                 utxos: vec![reference],
                 size: marketplace_helpers::objects::WorkSize::build(input_amount).unwrap(),
@@ -1940,11 +2002,12 @@ mod tests {
                     WU::try_from(u128::from(address) + 1).unwrap(),
                 )]),
             );
+            let bill = Bill::new(vec![transaction], TxIdentifier::COIN);
+            let mut tx_contract = TxContract::new();
+            tx_contract.add_bill(TxIdentifier::COIN, bill);
             let previous_block = Block::new(
                 genesis.header(),
-                BlockBody::new(vec![Contract::TX(TxContract::new(Bill::new(vec![
-                    transaction,
-                ])))]),
+                BlockBody::new(vec![Contract::TX(tx_contract)]),
             );
             let candidate = Block::empty(previous_block.header());
             let candidate_header = *candidate.header();
@@ -2167,9 +2230,7 @@ mod tests {
         let amount = WU::try_from(25_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
         let bill = spending_bill(reference, &owner, amount);
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let tx_contract = Arc::new(TxContract::new_with_auth(bill, auth));
+        let tx_contract = Arc::new(tx_contract_from_bill(bill, &owner));
 
         let workers = 2;
         let barrier = Arc::new(Barrier::new(workers + 1));
@@ -2187,7 +2248,7 @@ mod tests {
                 sender
                     .send(
                         runtime_handle
-                            .block_on(core.handle_bill(tx_contract.as_ref().clone()))
+                            .block_on(core.handle_txctr(tx_contract.as_ref().clone()))
                             .is_ok(),
                     )
                     .unwrap();
@@ -2240,12 +2301,10 @@ mod tests {
                 Some(vec![missing_reference]),
                 Some(vec![TxOpt::new(owner.as_lock(), amount)]),
             ),
-        ]);
-        let mut invalid_auth = HashMap::new();
-        invalid_auth.insert(owner.as_lock().id(), owner.sign(&invalid_bill.id()));
-        let invalid_contract = TxContract::new_with_auth(invalid_bill, invalid_auth);
+        ], TxIdentifier::COIN);
+        let invalid_contract = tx_contract_from_bill(invalid_bill, &owner);
 
-        assert!(runtime.block_on(core.handle_bill(invalid_contract)).is_err());
+        assert!(runtime.block_on(core.handle_txctr(invalid_contract)).is_err());
         assert!(with_chain(&core, |chain| chain.cache().is_empty()));
         assert_eq!(
             with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
@@ -2253,12 +2312,10 @@ mod tests {
         );
 
         let valid_bill = spending_bill(valid_reference, &owner, amount);
-        let mut valid_auth = HashMap::new();
-        valid_auth.insert(owner.as_lock().id(), owner.sign(&valid_bill.id()));
-        let valid_contract = TxContract::new_with_auth(valid_bill, valid_auth);
+        let valid_contract = tx_contract_from_bill(valid_bill, &owner);
         let valid_contract_id = valid_contract.id();
 
-        runtime.block_on(core.handle_bill(valid_contract))
+        runtime.block_on(core.handle_txctr(valid_contract))
             .expect("rolled-back UTXO should be spendable");
         assert_eq!(
             with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
