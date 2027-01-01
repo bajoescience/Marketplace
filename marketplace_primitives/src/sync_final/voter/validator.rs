@@ -163,4 +163,54 @@ impl WRVote for ValidatedWR {
 
 #[cfg(test)]
 mod tests {
+    use marketplace_helpers::objects::IdHash;
+
+    use super::*;
+    use crate::sync_final::Block;
+
+    // A proposal-less validator must vote for the empty-block sentinel and verify correctly.
+    #[test]
+    fn proposalless_validator_verifies_and_uses_empty_block_vote() {
+        let owner = Owner::new_sig();
+        let seed = Block::genesis().header().prev();
+        let validated = Validated::new(&owner, None, &seed, 4);
+        let wrapped = ValidatedWR {
+            validated: validated.clone(),
+            subusers: 7,
+        };
+
+        assert!(validated.verify().is_ok());
+        assert_eq!(validated.round(), 4);
+        assert!(matches!(validated.voter().role(), Role::Validator(4)));
+        assert_eq!(wrapped.as_vote(), [0; 32]);
+        assert_eq!(wrapped.votes(), 7);
+    }
+
+    // A validator carrying a proposal must vote for that proposal header.
+    #[test]
+    fn validator_with_proposal_uses_proposal_header_vote() {
+        let owner = Owner::new_sig();
+        let header = *Block::genesis().header();
+        let seed = header.prev();
+        let proposal = Proposal::new(&owner, header, &seed);
+        let validated = Validated::new(&owner, Some(proposal.clone()), &seed, 2);
+        let wrapped = ValidatedWR {
+            validated,
+            subusers: 3,
+        };
+
+        assert_eq!(wrapped.validated.verify().unwrap(), ());
+        assert_eq!(wrapped.as_vote(), proposal.header().id());
+        assert_eq!(wrapped.validated.voter().proposal().unwrap().id(), proposal.id());
+    }
+
+    // Validator verification must fail when the proof seed is changed.
+    #[test]
+    fn validator_rejects_wrong_seed() {
+        let owner = Owner::new_sig();
+        let seed = [5; 32];
+        let validated = Validated::new(&owner, None, &seed, 0);
+
+        assert!(validated.voter().get_vrf_opt(&[6; 32]).is_err());
+    }
 }

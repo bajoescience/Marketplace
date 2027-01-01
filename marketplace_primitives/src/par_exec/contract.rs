@@ -74,7 +74,7 @@ impl Contract {
     pub fn gdc_opts(&self) -> Option<Vec<(TxOptRef, TxOpt)>> {
         let bills = self.bills()?;
 
-         let Some(bill) = bills.inner().get(&TxIdentifier::COIN.id()) else {
+        let Some(bill) = bills.inner().get(&TxIdentifier::COIN.id()) else {
             return None;
         };
 

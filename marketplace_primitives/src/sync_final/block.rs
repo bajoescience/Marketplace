@@ -145,7 +145,7 @@ impl Block {
     }
 
     // Total utxo sum
-    pub fn utxo_sum(&self) -> WU {
+    pub fn gdc_utxo_sum(&self) -> WU {
         self.body().gdc_utxo_sum()
     }
 
@@ -178,7 +178,7 @@ impl Block {
     pub fn validate(&self, prev_header: &BlockHeader) -> AgentResult<()> {
         // Compare headers
         if self.header().prev() != prev_header.id() {
-            return Err(format!("Block Validation Error: Block header does not match expected"));
+            return Err(format!("Block Validation Error: Block header does not match previous"));
         }
 
         Ok(())
@@ -249,6 +249,6 @@ mod tests {
         let wrong_previous = BlockHeader::new(&previous, &BlockBody::new(Vec::new()));
 
         let err = block.validate(&wrong_previous).unwrap_err();
-        assert_eq!(err, "Error: Block header does not match expected");
+        assert_eq!(err, "Block Validation Error: Block header does not match previous");
     }
 }

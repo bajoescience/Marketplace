@@ -29,8 +29,11 @@ impl Bills {
     // Initialize genesis Bill for currencies
     pub fn genesis() -> Self {
         let mut bills = HashMap::new();
+        let gtt_tid = Tx::gtt().tid();
 
-        bills.insert(TxIdentifier::COIN.id(), Bill::genesis());
+        // Genesis bills
+        bills.insert(TxIdentifier::COIN.id(), Bill::gdc_genesis());
+        bills.insert(gtt_tid.id(), Bill::gtt_genesis());
 
         Self(bills)
     }
@@ -67,11 +70,20 @@ impl Bill {
         }
     }
 
-    // Initialize genesis Bill for currencies
-    pub fn genesis() -> Self {
+    // Initialize genesis Bill for gdc
+    pub fn gdc_genesis() -> Self {
         Self {
-            txs: vec![Tx::genesis(), Tx::gtt()],
+            txs: vec![Tx::genesis()],
             tid: TxIdentifier::COIN
+        }
+    }
+
+    // Initialize genesis bill for GTT
+    pub fn gtt_genesis() -> Self {
+        let tx = Tx::gtt();
+        Self {
+            tid: tx.tid(),
+            txs: vec![tx]
         }
     }
 
@@ -188,7 +200,8 @@ impl Verify for Bill {
 
 #[cfg(test)]
 mod tests {
-    use crate::par_exec::{Bill, Tx, TxIdentifier};
+    use crate::par_exec::{Bill, Bills, Tx, TxIdentifier};
+    use marketplace_helpers::objects::IdHash;
 
     // A bill should retain the transactions supplied to its constructor.
     #[test]
@@ -199,16 +212,47 @@ mod tests {
         assert!(bill.get_txs()[0].is_coin());
     }
 
-    // The genesis bill should contain the initial coin and token transactions.
+    // The GDC genesis bill should contain only the initial coin transaction.
     #[test]
-    fn genesis_bill_contains_initial_currency_transactions() {
-        let bill = Bill::genesis();
+    fn gdc_genesis_bill_contains_initial_coin_transaction() {
+        let bill = Bill::gdc_genesis();
 
-        assert_eq!(bill.get_txs().len(), 2);
+        assert_eq!(bill.get_txs().len(), 1);
         assert!(matches!(bill.get_txs()[0].tid(), TxIdentifier::COIN));
+        assert_eq!(bill.get_tid(), TxIdentifier::COIN);
+    }
+
+    // The GTT genesis bill should keep its token transaction under its own identifier.
+    #[test]
+    fn gtt_genesis_bill_contains_initial_token_transaction() {
+        let bill = Bill::gtt_genesis();
+
+        assert_eq!(bill.get_txs().len(), 1);
         assert!(matches!(
-            bill.get_txs()[1].tid(),
+            bill.get_txs()[0].tid(),
             TxIdentifier::TOKEN(Some(_))
         ));
+        assert_eq!(bill.get_tid(), bill.get_txs()[0].tid());
+    }
+
+    // The bills genesis collection should keep the coin and token bills separate.
+    #[test]
+    fn genesis_collection_contains_separate_coin_and_token_bills() {
+        let bills = Bills::genesis();
+        let gdc = bills
+            .inner()
+            .get(&TxIdentifier::COIN.id())
+            .expect("GDC genesis bill should be present");
+        let gtt = bills
+            .inner()
+            .values()
+            .find(|bill| matches!(bill.get_tid(), TxIdentifier::TOKEN(Some(_))))
+            .expect("GTT genesis bill should be present");
+
+        assert_eq!(bills.inner().len(), 2);
+        assert_eq!(gdc.get_txs().len(), 1);
+        assert!(matches!(gdc.get_tid(), TxIdentifier::COIN));
+        assert_eq!(gtt.get_txs().len(), 1);
+        assert!(matches!(gtt.get_txs()[0].tid(), TxIdentifier::TOKEN(Some(_))));
     }
 }

@@ -75,3 +75,51 @@ pub enum NetworkCommand {
         res: NetworkResponse
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use borsh::BorshDeserialize;
+
+    use super::*;
+
+    // NetworkRequest variants must survive a Borsh round trip without changing IDs or indices.
+    #[test]
+    fn network_request_serialization_round_trip() {
+        let requests = [
+            NetworkRequest::GetBlock([1; 32]),
+            NetworkRequest::GetBlockInfo(7),
+            NetworkRequest::GetBlockHeader(8),
+            NetworkRequest::GetLatestBlockHeader,
+        ];
+
+        for request in requests {
+            let bytes = borsh::to_vec(&request).unwrap();
+            let restored = NetworkRequest::try_from_slice(&bytes).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&restored),
+                std::mem::discriminant(&request),
+            );
+        }
+    }
+
+    // NetworkMessage request data must retain peer, request ID, and request payload.
+    #[test]
+    fn network_message_request_round_trip() {
+        let message = NetworkMessage::Request {
+            peer: vec![3, 2, 1],
+            req: NetworkRequest::GetBlockInfo(12),
+            req_id: "request-12".into(),
+        };
+        let bytes = borsh::to_vec(&message).unwrap();
+        let restored = NetworkMessage::try_from_slice(&bytes).unwrap();
+
+        assert!(matches!(
+            restored,
+            NetworkMessage::Request {
+                peer,
+                req: NetworkRequest::GetBlockInfo(12),
+                req_id,
+            } if peer == vec![3, 2, 1] && req_id == "request-12"
+        ));
+    }
+}

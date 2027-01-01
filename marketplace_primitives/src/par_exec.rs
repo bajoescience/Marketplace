@@ -18,13 +18,13 @@ pub use self::work::{ExecuteTime, WorkPtr, WorkIpt, WorkPtrIpts};
 mod tests {
     use super::{Bill, Contract};
 
-    // Parallel-execution re-exports should provide the genesis bill and contract.
+    // Parallel-execution re-exports should provide the GDC genesis bill and contract.
     #[test]
     fn genesis_values_are_available_through_the_module() {
-        let bill = Bill::genesis();
+        let bill = Bill::gdc_genesis();
         let contract = Contract::genesis();
 
-        assert_eq!(bill.get_txs().len(), 2);
+        assert_eq!(bill.get_txs().len(), 1);
         assert!(matches!(contract, Contract::TX(_)));
     }
 }

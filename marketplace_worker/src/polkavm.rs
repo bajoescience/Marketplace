@@ -104,7 +104,7 @@ pub async fn execute_guest(workptr: &WorkPtr, stall_path: String) -> StdResult<R
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{fs, sync::Arc, time::Duration};
 
     use marketplace_helpers::objects::{WU, WorkSize};
     use marketplace_primitives::{
@@ -137,13 +137,19 @@ mod tests {
         )
     }
 
-    fn malformed_stall() -> Stall {
-        Stall {
+    fn malformed_stall_path() -> String {
+        let stall = Stall {
             blob: vec![0],
             description: "invalid test program".into(),
             gas: WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
             version: "test".into(),
-        }
+        };
+        let path = std::env::temp_dir().join(format!(
+            "marketplace_worker_malformed_{}.stall",
+            std::process::id(),
+        ));
+        fs::write(&path, borsh::to_vec(&stall).unwrap()).unwrap();
+        path.to_string_lossy().into_owned()
     }
 
     // Guest execution must reject malformed program bytes as an error, not panic.
@@ -151,18 +157,22 @@ mod tests {
     async fn malformed_program_is_reported_as_execution_error() {
         let workptr = test_workptr();
 
-        assert!(execute_guest(&workptr, malformed_stall()).await.is_err());
+        let stall_path = malformed_stall_path();
+        assert!(execute_guest(&workptr, stall_path.clone()).await.is_err());
+        fs::remove_file(stall_path).ok();
     }
 
     // Concurrent malformed guest executions must each complete with an error without corrupting shared input.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_malformed_programs_fail_independently() {
         let workptr = Arc::new(test_workptr());
+        let stall_path = malformed_stall_path();
         let tasks: Vec<_> = (0..8)
             .map(|_| {
                 let workptr = Arc::clone(&workptr);
+                let stall_path = stall_path.clone();
                 tokio::spawn(async move {
-                    execute_guest(&workptr, malformed_stall()).await.is_err()
+                    execute_guest(&workptr, stall_path).await.is_err()
                 })
             })
             .collect();
@@ -175,5 +185,6 @@ mod tests {
                     .expect("guest execution task panicked")
             );
         }
+        fs::remove_file(stall_path).ok();
     }
 }

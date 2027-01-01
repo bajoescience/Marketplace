@@ -903,7 +903,7 @@ impl<T: Balances + Send + Sync + 'static> Core<T> {
     ///
     /// This process happens every epoch in a constant loop
     async fn handle_epoch(&self) {
-        let jobs = self.jobs.get_pending_jobs();
+        let jobs = self.jobs.take_pending_jobs();
 
         // Add ctrs to cache
         self.read_from_chain().await.add_ctrs(jobs);
@@ -1034,7 +1034,7 @@ mod tests {
     use marketplace_primitives::{par_exec::WorkIpt, sync_final::voter::validator::ValidatedWR};
     use marketplace_primitives::{
         par_exec::{
-            Bill, Contract, ExecuteTime, JobContract, Tx, TxContract, TxIdentifier, TxOpt,
+            Bill, Bills, Contract, ExecuteTime, JobContract, Tx, TxContract, TxIdentifier, TxOpt,
             TxOptRef, Whiteroom, WorkPtr, work::WorkPtrIpts,
         },
         sync_final::{
@@ -1042,7 +1042,7 @@ mod tests {
             Validated,
         },
     };
-    use marketplace_wallet::Owner;
+    use marketplace_wallet::{Owner};
     use tokio::sync::RwLock;
 
     use super::Core;
@@ -1055,6 +1055,15 @@ mod tests {
         ));
         let _ = fs::remove_file(&path);
         path
+    }
+
+    fn tx_contract_from_bill(bill: Bill, owner: &Owner) -> TxContract {
+        let mut bills = Bills::new();
+        bills.add_bill(bill.get_tid(), bill);
+        let mut contract = TxContract::new_with_auth(bills, HashMap::new());
+        let contract_id = contract.id();
+        contract.add_auth(owner.as_lock(), owner.sign(&contract_id));
+        contract
     }
 
     fn core(
@@ -1274,7 +1283,8 @@ mod tests {
             Some(vec![TxOpt::new(owner.as_lock(), amount)]),
         );
         let reference = TxOptRef::new(funding_tx.id(), 0);
-        with_chain_write(core, |chain| chain.state().put_opts(&funding_tx));
+        let bill = Bill::new(vec![funding_tx], TxIdentifier::COIN);
+        with_chain_write(core, |chain| chain.state().put_bill_opts(&bill));
         reference
     }
 
@@ -1287,7 +1297,8 @@ mod tests {
             Some(vec![TxOpt::new(owner.as_voter_lock(), amount)]),
         );
         with_chain_write(core, |chain| {
-            chain.state().put_opts(&funding_tx);
+            let bill = Bill::new(vec![funding_tx], TxIdentifier::COIN);
+            chain.state().put_bill_opts(&bill);
         });
     }
 
@@ -1297,7 +1308,7 @@ mod tests {
             TxIdentifier::COIN,
             Some(vec![reference]),
             Some(vec![TxOpt::new(owner.as_lock(), amount)]),
-        )])
+        )], TxIdentifier::COIN)
     }
 
     // Build an authenticated consensus for a specific header using one funded voter.
@@ -1430,7 +1441,8 @@ mod tests {
                 WU::try_from(1_000).unwrap(),
             )]),
         );
-        let tx_contract = TxContract::new(Bill::new(vec![tx]));
+        let mut tx_contract = TxContract::new();
+        tx_contract.add_bill(TxIdentifier::COIN, Bill::new(vec![tx], TxIdentifier::COIN));
         let block = Block::new(
             Block::genesis().header(),
             BlockBody::new(vec![Contract::TX(tx_contract)]),
@@ -1639,7 +1651,7 @@ mod tests {
 
         let peer_block = Block::new(
             &genesis_header,
-            BlockBody::new(vec![Contract::TX(TxContract::new(Bill::new(Vec::new())))]),
+            BlockBody::new(vec![Contract::TX(TxContract::new())]),
         );
         let peer_header = *peer_block.header();
         let validation_seed = with_chain(&core, |chain| chain.latest_header().id());
@@ -1732,15 +1744,14 @@ mod tests {
         let amount = WU::try_from(1_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
         let bill = spending_bill(reference, &owner, amount);
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let tx_contract = TxContract::new_with_auth(bill.clone(), auth);
+        let tx_contract = tx_contract_from_bill(bill.clone(), &owner);
+        let contract_id = tx_contract.id();
         let message = ProtocolMessage::Tx(tx_contract);
 
         let result = runtime.block_on(core.handle_message(message, vec![1]));
 
         assert!(result.is_ok());
-        assert!(with_chain(&core, |chain| chain.cache().contains_key(&bill.id())));
+        assert!(with_chain(&core, |chain| chain.cache().contains_key(&contract_id)));
         assert_eq!(
             with_chain(&core, |chain| chain.gdc_balance(owner.as_lock())),
             WU::default()
@@ -1755,7 +1766,7 @@ mod tests {
         let job = work_job(&owner, 23);
         let id = job.id();
 
-        core.jobs.add_contract(job, Vec::new());
+        runtime.block_on(core.jobs.add_contract(job, Vec::new()));
         core.jobs.handle_consensus(id);
         runtime.block_on(core.handle_epoch());
 
@@ -1773,9 +1784,7 @@ mod tests {
         let amount = WU::try_from(25_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
         let bill = spending_bill(reference, &owner, amount);
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let tx_contract = TxContract::new_with_auth(bill, auth);
+        let tx_contract = tx_contract_from_bill(bill, &owner);
 
         let contract_id = tx_contract.id();
         runtime.block_on(core.handle_txctr(tx_contract))?;
@@ -1806,10 +1815,8 @@ mod tests {
                 owner.as_lock(),
                 WU::try_from(25_000).unwrap(),
             )]),
-        )]);
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let tx_contract = TxContract::new_with_auth(bill, auth);
+        )], TxIdentifier::COIN);
+        let tx_contract = tx_contract_from_bill(bill, &owner);
 
         assert!(runtime.block_on(core.handle_txctr(tx_contract)).is_err());
         assert!(with_chain(&core, |chain| chain.cache().is_empty()));
@@ -1995,11 +2002,12 @@ mod tests {
                     WU::try_from(u128::from(address) + 1).unwrap(),
                 )]),
             );
+            let bill = Bill::new(vec![transaction], TxIdentifier::COIN);
+            let mut tx_contract = TxContract::new();
+            tx_contract.add_bill(TxIdentifier::COIN, bill);
             let previous_block = Block::new(
                 genesis.header(),
-                BlockBody::new(vec![Contract::TX(TxContract::new(Bill::new(vec![
-                    transaction,
-                ])))]),
+                BlockBody::new(vec![Contract::TX(tx_contract)]),
             );
             let candidate = Block::empty(previous_block.header());
             let candidate_header = *candidate.header();
@@ -2222,9 +2230,7 @@ mod tests {
         let amount = WU::try_from(25_000).unwrap();
         let reference = fund_owner(&core, &owner, amount);
         let bill = spending_bill(reference, &owner, amount);
-        let mut auth = HashMap::new();
-        auth.insert(owner.as_lock().id(), owner.sign(&bill.id()));
-        let tx_contract = Arc::new(TxContract::new_with_auth(bill, auth));
+        let tx_contract = Arc::new(tx_contract_from_bill(bill, &owner));
 
         let workers = 2;
         let barrier = Arc::new(Barrier::new(workers + 1));
@@ -2295,10 +2301,8 @@ mod tests {
                 Some(vec![missing_reference]),
                 Some(vec![TxOpt::new(owner.as_lock(), amount)]),
             ),
-        ]);
-        let mut invalid_auth = HashMap::new();
-        invalid_auth.insert(owner.as_lock().id(), owner.sign(&invalid_bill.id()));
-        let invalid_contract = TxContract::new_with_auth(invalid_bill, invalid_auth);
+        ], TxIdentifier::COIN);
+        let invalid_contract = tx_contract_from_bill(invalid_bill, &owner);
 
         assert!(runtime.block_on(core.handle_txctr(invalid_contract)).is_err());
         assert!(with_chain(&core, |chain| chain.cache().is_empty()));
@@ -2308,9 +2312,7 @@ mod tests {
         );
 
         let valid_bill = spending_bill(valid_reference, &owner, amount);
-        let mut valid_auth = HashMap::new();
-        valid_auth.insert(owner.as_lock().id(), owner.sign(&valid_bill.id()));
-        let valid_contract = TxContract::new_with_auth(valid_bill, valid_auth);
+        let valid_contract = tx_contract_from_bill(valid_bill, &owner);
         let valid_contract_id = valid_contract.id();
 
         runtime.block_on(core.handle_txctr(valid_contract))

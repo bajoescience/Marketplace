@@ -700,7 +700,8 @@ mod tests {
         );
         let state = State::<DefaultBalances>::new();
 
-        state.put_opt(&tx);
+        let bill = Bill::new(vec![tx.clone()], TxIdentifier::COIN);
+        state.put_bill_opts(&bill);
 
         assert_eq!(state.get_gdc_balance(lock), amount);
         let reference = TxOptRef::new(tx.id(), 0);
@@ -725,11 +726,12 @@ mod tests {
         );
         let state = State::<DefaultBalances>::new();
         state.get_mut_coin_balance_list().put(reference, output);
-        let removed = state.get_ref_opts(&tx)?;
+        let bill = Bill::new(vec![tx.clone()], TxIdentifier::COIN);
+        let removed = state.remove_ipts_with_bill(&bill)?;
         assert_eq!(removed.len(), 1);
         assert_eq!(state.get_gdc_balance(lock), WU::default());
 
-        state.revert_ref_opts(&tx, removed, None);
+        state.revert_bill_ipts(&bill, removed);
         assert_eq!(state.get_gdc_balance(lock), output.amount());
         Ok(())
     }
@@ -749,7 +751,8 @@ mod tests {
         );
         let reference = TxOptRef::new(funding.id(), 0);
         let state = State::<DefaultBalances>::new();
-        state.put_opts(&funding);
+        let funding_bill = Bill::new(vec![funding.clone()], TxIdentifier::COIN);
+        state.put_bill_opts(&funding_bill);
 
         assert_eq!(state.get_voter_list().total(), amount);
         assert_eq!(state.get_voter_list().voter_balance(lock)?, amount);
@@ -762,7 +765,8 @@ mod tests {
             Some(vec![reference]),
             Some(vec![TxOpt::new(owner.as_lock(), amount)]),
         );
-        assert!(state.get_ref_opts(&attempted_spend).is_err());
+        let attempted_bill = Bill::new(vec![attempted_spend], TxIdentifier::COIN);
+        assert!(state.remove_ipts_with_bill(&attempted_bill).is_err());
         assert_eq!(state.get_voter_list().total(), amount);
         assert_eq!(state.get_voter_list().voter_balance(lock)?, amount);
         Ok(())
@@ -784,7 +788,8 @@ mod tests {
         );
         let reference = TxOptRef::new(funding.id(), 0);
         let mut state = State::<DefaultBalances>::new();
-        state.put_opts(&funding);
+        let funding_bill = Bill::new(vec![funding.clone()], TxIdentifier::COIN);
+        state.put_bill_opts(&funding_bill);
 
         let unauthorized = Contract::VOTER(VoterContract::new(
             Voter { ipt: reference },
@@ -811,7 +816,8 @@ mod tests {
             Some(vec![reference]),
             Some(vec![TxOpt::new(owner.as_lock(), amount)]),
         );
-        assert_eq!(state.get_ref_opts(&spend)?.len(), 1);
+        let spend_bill = Bill::new(vec![spend], TxIdentifier::COIN);
+        assert_eq!(state.remove_ipts_with_bill(&spend_bill)?.len(), 1);
         Ok(())
     }
 

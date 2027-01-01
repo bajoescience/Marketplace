@@ -245,6 +245,8 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use marketplace_helpers::{
         functions,
         objects::{WU, WorkSize},
@@ -306,11 +308,23 @@ mod tests {
             gas: WorkSize::build(WU::try_from(10_000).unwrap()).unwrap(),
             version: "test".into(),
         };
+        let stall_path = std::env::temp_dir().join(format!(
+            "marketplace_worker_task_malformed_{}.stall",
+            std::process::id(),
+        ));
+        fs::write(&stall_path, borsh::to_vec(&stall).unwrap()).unwrap();
 
-        let outcome = Worker::task(job, stall, owner, pool_sender).await;
+        let outcome = Worker::task(
+            job,
+            stall_path.to_string_lossy().into_owned(),
+            owner,
+            pool_sender,
+        )
+        .await;
 
         assert!(outcome.is_err());
         assert!(results.try_recv().is_err());
+        fs::remove_file(stall_path).ok();
     }
 
     // A zero-sized worker pool must be rejected before creating worker threads.

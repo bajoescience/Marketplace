@@ -544,12 +544,22 @@ mod tests {
         channel,
         message::{NetworkRequest, NetworkResponse},
     };
-    use std::time::Duration;
+    use std::{fs, path::PathBuf, time::Duration};
+
+    fn test_keypair_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "marketplace_p2p_{name}_{}.key",
+            std::process::id(),
+        ));
+        let _ = fs::remove_file(&path);
+        path
+    }
 
     // A node must subscribe to the global topic to receive ordinary marketplace messages.
     #[tokio::test]
     async fn swarm_subscribes_to_global_messages() -> StdResult<()> {
-        let network = MarketplaceNetwork::new("0", None)?;
+        let keypair_path = test_keypair_path("global_topic");
+        let network = MarketplaceNetwork::new("0", &keypair_path, false, Vec::new())?;
         let global_hash = global_topic().hash();
 
         assert!(
@@ -561,6 +571,7 @@ mod tests {
                 .any(|topic| topic == &global_hash),
             "swarm did not subscribe to the global marketplace topic"
         );
+        fs::remove_file(keypair_path).ok();
         Ok(())
     }
 
@@ -574,8 +585,12 @@ mod tests {
             .build()?;
 
         runtime.block_on(async {
-        let mut requester = MarketplaceNetwork::new("0", None)?;
-        let mut responder = MarketplaceNetwork::new("0", None)?;
+        let requester_keypair = test_keypair_path("concurrent_requester");
+        let responder_keypair = test_keypair_path("concurrent_responder");
+        let mut requester =
+            MarketplaceNetwork::new("0", &requester_keypair, false, Vec::new())?;
+        let mut responder =
+            MarketplaceNetwork::new("0", &responder_keypair, false, Vec::new())?;
 
         let responder_address = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -591,7 +606,7 @@ mod tests {
         let responder_peer = *responder.swarm.local_peer_id();
         let mut dial_address = responder_address;
         dial_address.push(libp2p::multiaddr::Protocol::P2p(responder_peer.into()));
-        requester.add_bootstrap_peer(&dial_address.to_string())?;
+        requester.add_peer(&dial_address.to_string())?;
 
         let (requester_handle, _requester_inbound, requester_channels) = channel::channels(8);
         let (responder_handle, mut responder_inbound, responder_channels) = channel::channels(8);
@@ -655,6 +670,8 @@ mod tests {
         responder_task.abort();
         let _ = requester_task.await;
         let _ = responder_task.await;
+        fs::remove_file(requester_keypair).ok();
+        fs::remove_file(responder_keypair).ok();
         Ok(())
         })
     }
@@ -662,7 +679,8 @@ mod tests {
     // A failed outbound request must resolve the pending caller with the error response.
     #[tokio::test]
     async fn outbound_failure_completes_request_with_error_response() -> StdResult<()> {
-        let network = MarketplaceNetwork::new("0", None)?;
+        let keypair_path = test_keypair_path("outbound_failure");
+        let network = MarketplaceNetwork::new("0", &keypair_path, false, Vec::new())?;
         let (handle, _inbound, network_channels) = channel::channels(1);
         let network_task = tokio::spawn(network.run(network_channels));
 
@@ -674,6 +692,7 @@ mod tests {
 
         network_task.abort();
         let _ = network_task.await;
+        fs::remove_file(keypair_path).ok();
 
         assert!(
             matches!(outcome, Ok(Ok(NetworkResponse::ERROR))),

@@ -636,8 +636,11 @@ impl<B: Balances> Blockchain<B> {
     }
 
     /// Total goldcoin in chain
+    /// 
+    /// this is given by the sum of all goldcoins created 
+    /// across the chain and the instantiated goldcoins at genesis launch
     pub fn total_gdc(&self) -> WU {
-        self.worth_in_gdc() + Block::genesis().utxo_sum()
+        self.worth_in_gdc() + Block::genesis().gdc_utxo_sum()
     }
 
     /// Check if a block id belongs to a recent block
@@ -910,11 +913,12 @@ mod tests {
     use marketplace_primitives::{
         par_exec::{
             Bill, Bills, ExecuteTime, Tx, TxContract, TxIdentifier, TxOpt, TxOptRef, Whiteroom, WorkIpt, WorkPtr, contract::voter::{Voter, VoterContract}, work::WorkPtrIpts,
+            JobContract,
         }, sync_final::{
             Proposal, Validated, voter::{Voter as SyncVoter, validator::ValidatedWR},
         },
     };
-    use marketplace_wallet::Owner;
+    use marketplace_wallet::{Owner};
     use std::{
         assert_eq,
         collections::HashMap,
@@ -936,6 +940,15 @@ mod tests {
         path
     }
 
+    fn tx_contract_from_bill(bill: Bill, owner: &Owner) -> TxContract {
+        let mut bills = Bills::new();
+        bills.add_bill(bill.get_tid(), bill);
+        let mut contract = TxContract::new_with_auth(bills, HashMap::new());
+        let contract_id = contract.id();
+        contract.add_auth(owner.as_lock(), owner.sign(&contract_id));
+        contract
+    }
+
     fn fund_voter_with(
         chain: &Blockchain<state::DefaultBalances>,
         owner: &Owner,
@@ -947,7 +960,8 @@ mod tests {
             None,
             Some(vec![TxOpt::new(owner.as_voter_lock(), amount)]),
         );
-        chain.state().put_opts(&funding);
+        let bill = Bill::new(vec![funding], TxIdentifier::COIN);
+        chain.state().put_bill_opts(&bill);
     }
 
     fn fund_voter(chain: &Blockchain<state::DefaultBalances>, owner: &Owner) {
@@ -1357,7 +1371,8 @@ mod tests {
         );
         let reference = TxOptRef::new(funding.id(), 0);
         let chain = Blockchain::<state::DefaultBalances>::init(&path)?;
-        chain.state().put_opts(&funding);
+        let funding_bill = Bill::new(vec![funding], TxIdentifier::COIN);
+        chain.state().put_bill_opts(&funding_bill);
         let initial_voter_total = chain.voter_total();
 
         let unpin = Contract::VOTER(VoterContract::new(
@@ -1543,7 +1558,7 @@ mod tests {
                 &candidate_path,
                 Block::test_genesis(&owner),
             )?;
-            let funding_tx = Contract::test_genesis(&owner).txs().remove(0);
+            let funding_tx = Bill::test_genesis(&owner, WU::GDC()).get_txs()[0].clone();
             let input_ref = TxOptRef::new(funding_tx.id(), 1);
             let input_amount = funding_tx.opts()[1].amount();
             let owner_amount = input_amount - recipient_amount;
@@ -1555,10 +1570,8 @@ mod tests {
                     TxOpt::new(recipient.as_lock(), recipient_amount),
                     TxOpt::new(owner.as_lock(), owner_amount),
                 ]),
-            )]);
-            let bill_id = bill.id();
-            let mut tx_contract = TxContract::new(bill);
-            tx_contract.add_auth(owner.as_lock(), owner.sign(&bill_id));
+            )], TxIdentifier::COIN);
+            let tx_contract = tx_contract_from_bill(bill, &owner);
             let contract = Contract::TX(tx_contract);
             let parent = candidate.latest_header();
             let block = Block::new(
@@ -1891,10 +1904,8 @@ mod tests {
             Some(vec![input_ref]),
             Some(vec![TxOpt::new(recipient_lock, amount)]),
         );
-        let bill = Bill::new(vec![tx]);
-        let mut auth = HashMap::new();
-        auth.insert(owner_lock.id(), owner.sign(&bill.id()));
-        let contract = Contract::TX(TxContract::new_with_auth(bill, auth));
+        let bill = Bill::new(vec![tx], TxIdentifier::COIN);
+        let contract = Contract::TX(tx_contract_from_bill(bill, &owner));
         let previous = Block::genesis().header().to_owned();
         let block = Block::new(&previous, BlockBody::new(vec![contract]));
         let wrong_previous = BlockHeader::new(&previous, &BlockBody::empty());
@@ -1942,12 +1953,10 @@ mod tests {
             Some(vec![missing_ref]),
             Some(vec![TxOpt::new(lock, WU::try_from(50u128).unwrap())]),
         );
-        let bill = Bill::new(vec![first, second]);
-        let mut auth = HashMap::new();
-        auth.insert(lock.id(), owner.sign(&bill.id()));
-        let txctr = TxContract::new_with_auth(bill, auth);
+        let bill = Bill::new(vec![first, second], TxIdentifier::COIN);
+        let txctr = tx_contract_from_bill(bill, &owner);
 
-        let err = chain.get_bill_utxos(&txctr).unwrap_err();
+        let err = chain.state().get_txctr_utxos(&txctr).unwrap_err();
         assert!(err.contains("could not be found"));
         assert_eq!(chain.gdc_balance(lock), first_output.amount());
 
@@ -1982,12 +1991,10 @@ mod tests {
                 WU::try_from(250u128).unwrap(),
             )]),
         );
-        let bill = Bill::new(vec![tx]);
-        let mut auth = HashMap::new();
-        auth.insert(lock.id(), owner.sign(&bill.id()));
-        let txctr = TxContract::new_with_auth(bill, auth);
+        let bill = Bill::new(vec![tx], TxIdentifier::COIN);
+        let txctr = tx_contract_from_bill(bill, &owner);
 
-        let err = chain.get_bill_utxos(&txctr).unwrap_err();
+        let err = chain.state().get_txctr_utxos(&txctr).unwrap_err();
         assert!(err.contains("ipts and opts not equal"));
         assert_eq!(chain.gdc_balance(lock), input_amount);
 
@@ -2030,12 +2037,10 @@ mod tests {
                 WU::try_from(250u128).unwrap(),
             )]),
         );
-        let bill = Bill::new(vec![valid, inflated]);
-        let mut auth = HashMap::new();
-        auth.insert(lock.id(), owner.sign(&bill.id()));
-        let txctr = TxContract::new_with_auth(bill, auth);
+        let bill = Bill::new(vec![valid, inflated], TxIdentifier::COIN);
+        let txctr = tx_contract_from_bill(bill, &owner);
 
-        let err = chain.get_bill_utxos(&txctr).unwrap_err();
+        let err = chain.state().get_txctr_utxos(&txctr).unwrap_err();
         assert!(err.contains("ipts and opts not equal"));
         assert_eq!(chain.gdc_balance(lock), first_amount + second_amount);
 
@@ -2076,12 +2081,10 @@ mod tests {
             Some(vec![second_ref]),
             Some(vec![TxOpt::new(lock, second_output.amount())]),
         );
-        let bill = Bill::new(vec![first, second]);
-        let mut auth = HashMap::new();
-        auth.insert(lock.id(), owner.sign(&bill.id()));
-        let txctr = TxContract::new_with_auth(bill, auth);
+        let bill = Bill::new(vec![first, second], TxIdentifier::COIN);
+        let txctr = tx_contract_from_bill(bill, &owner);
 
-        let err = chain.get_bill_utxos(&txctr).unwrap_err();
+        let err = chain.state().get_txctr_utxos(&txctr).unwrap_err();
         assert!(err.contains("Tx Output"));
         assert_eq!(chain.gdc_balance(lock), first_output.amount());
         assert_eq!(
@@ -2126,12 +2129,10 @@ mod tests {
                 )
             })
             .collect();
-        let bill = Bill::new(transactions);
-        let mut auth = HashMap::new();
-        auth.insert(lock.id(), owner.sign(&bill.id()));
-        let txctr = TxContract::new_with_auth(bill, auth);
+        let bill = Bill::new(transactions, TxIdentifier::COIN);
+        let txctr = tx_contract_from_bill(bill, &owner);
 
-        chain.get_bill_utxos(&txctr)?;
+        chain.state().get_txctr_utxos(&txctr)?;
         assert_eq!(chain.gdc_balance(lock), WU::default());
 
         fs::remove_file(path)?;
@@ -2184,7 +2185,7 @@ mod tests {
         auth.insert(lock.id(), owner.sign(&work.id()));
         let jobctr = JobContract::new_with_auth(work, auth);
 
-        let err = chain.get_workptr_utxos(&jobctr).unwrap_err();
+        let err = chain.state().get_workptr_utxos(&jobctr).unwrap_err();
         assert!(err.contains("Tx Output"));
         assert_eq!(chain.gdc_balance(lock), outputs[0].amount());
         assert_eq!(
@@ -2240,7 +2241,7 @@ mod tests {
         invalid_auth.insert(second_lock.id(), wrong_signer.sign(&work.id()));
         let invalid_job = JobContract::new_with_auth(work.clone(), invalid_auth);
 
-        assert!(chain.get_workptr_utxos(&invalid_job).is_err());
+        assert!(chain.state().get_workptr_utxos(&invalid_job).is_err());
         assert_eq!(chain.gdc_balance(first_lock), amount);
         assert_eq!(chain.gdc_balance(second_lock), amount);
 
@@ -2248,7 +2249,7 @@ mod tests {
         valid_auth.insert(first_lock.id(), first_owner.sign(&work.id()));
         valid_auth.insert(second_lock.id(), second_owner.sign(&work.id()));
         let valid_job = JobContract::new_with_auth(work, valid_auth);
-        let reserved = chain.get_workptr_utxos(&valid_job)?;
+        let reserved = chain.state().get_workptr_utxos(&valid_job)?;
 
         assert_eq!(reserved.len(), refs.len());
         assert_eq!(chain.gdc_balance(first_lock), WU::default());
@@ -2302,7 +2303,7 @@ mod tests {
         auth.insert(lock.id(), owner.sign(&work.id()));
         let jobctr = JobContract::new_with_auth(work, auth);
 
-        let err = chain.get_workptr_utxos(&jobctr).unwrap_err();
+        let err = chain.state().get_workptr_utxos(&jobctr).unwrap_err();
         assert!(err.contains("work size"));
         assert_eq!(
             chain.gdc_balance(lock),
@@ -2357,7 +2358,7 @@ mod tests {
         auth.insert(lock.id(), owner.sign(&work.id()));
         let jobctr = JobContract::new_with_auth(work, auth);
 
-        let removed = chain.get_workptr_utxos(&jobctr)?;
+        let removed = chain.state().get_workptr_utxos(&jobctr)?;
         assert_eq!(removed.len(), refs.len());
         assert_eq!(chain.gdc_balance(lock), WU::default());
 
@@ -2378,7 +2379,9 @@ mod tests {
             TxOpt::new(lock, WU::try_from(125u128).unwrap()),
         ];
 
-        chain.revert_jobctr_utxos(refs.iter().copied().zip(outputs.iter().copied()).collect());
+        chain.state().revert_jobctr_utxos(
+            refs.iter().copied().zip(outputs.iter().copied()).collect()
+        );
         assert_eq!(
             chain.gdc_balance(lock),
             outputs[0].amount() + outputs[1].amount(),

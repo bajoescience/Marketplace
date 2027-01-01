@@ -132,4 +132,34 @@ impl Verify for Proposal {
 
 #[cfg(test)]
 mod tests {
+    use marketplace_helpers::objects::IdHash;
+
+    use super::*;
+    use crate::sync_final::Block;
+
+    // A proposal must remain authenticated and expose its exact header and owner identity.
+    #[test]
+    fn proposal_verify_and_getters_preserve_authenticated_data() {
+        let owner = Owner::new_sig();
+        let header = *Block::genesis().header();
+        let seed = header.prev();
+        let proposal = Proposal::new(&owner, header, &seed);
+
+        assert!(proposal.verify().is_ok());
+        assert_eq!(proposal.header().id(), header.id());
+        assert_eq!(proposal.id(), proposal.voter().id());
+        assert!(matches!(proposal.voter().role(), Role::Proposer));
+        assert_eq!(proposal.voter().owner().id(), owner.as_voter_lock().id());
+    }
+
+    // Verifying a proposer proof against a different seed must fail.
+    #[test]
+    fn proposer_rejects_verification_with_wrong_seed() {
+        let owner = Owner::new_sig();
+        let header = *Block::genesis().header();
+        let seed = header.prev();
+        let proposal = Proposal::new(&owner, header, &seed);
+
+        assert!(proposal.voter().get_vrf_opt(&[77; 32]).is_err());
+    }
 }

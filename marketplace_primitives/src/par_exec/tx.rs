@@ -287,10 +287,6 @@ impl Tx {
         gtt.set_tid(tid).unwrap();
         gtt
     }
-
-    // TODO: Change this to use the inputs to fetch the referenced outputs
-    // and use state to verify the tx
-    // this should be done in state
 }
 
 // Getter functions
